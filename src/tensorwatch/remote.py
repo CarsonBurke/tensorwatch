@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import collections
 import functools
+import http.client
 import json
 import os
 import shutil
@@ -200,29 +201,34 @@ def request(
     upstream: proxy.Upstream, method: str, path: str, timeout: float = 10.0
 ) -> tuple[int, bytes]:
     """One request to a remote TensorWatch through its link."""
-    conn, reused = upstream.acquire()
-    try:
-        conn.timeout = timeout
-        if conn.sock is None:
-            conn.connect()  # now, so the timeout below applies to this request too
-        conn.sock.settimeout(timeout)
-        conn.request(method, path, headers={"Host": "localhost", PEER_HEADER: "1"})
-        response = conn.getresponse()
-        body = response.read()
-    except Exception:
-        conn.close()
-        if reused:  # an idle connection the remote closed; try a fresh one
-            return request(upstream, method, path, timeout)
-        raise
-    if response.will_close:
-        conn.close()
-    else:
-        # The pool is shared with board relays, which need the long timeout.
-        conn.timeout = proxy.READ_TIMEOUT
-        if conn.sock is not None:
-            conn.sock.settimeout(proxy.READ_TIMEOUT)
-        upstream.release(conn)
-    return response.status, body
+    for attempt in (1, 2):
+        conn, reused = upstream.acquire(fresh=attempt > 1)
+        try:
+            conn.timeout = timeout
+            if conn.sock is None:
+                conn.connect()  # now, so the timeout below applies to this request too
+            conn.sock.settimeout(timeout)
+            conn.request(method, path, headers={"Host": "localhost", PEER_HEADER: "1"})
+            response = conn.getresponse()
+            body = response.read()
+        except (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected):
+            conn.close()
+            if reused and attempt == 1:  # an idle connection the remote closed; try a fresh one
+                continue
+            raise
+        except Exception:
+            conn.close()
+            raise
+        if response.will_close or not response.isclosed():
+            conn.close()
+        else:
+            # The pool is shared with board relays, which need the long timeout.
+            conn.timeout = proxy.READ_TIMEOUT
+            if conn.sock is not None:
+                conn.sock.settimeout(proxy.READ_TIMEOUT)
+            upstream.release(conn)
+        return response.status, body
+    raise AssertionError("unreachable")
 
 
 #: Remote timestamps (epoch seconds) that a clock difference would skew.
@@ -446,7 +452,7 @@ class RemoteLink:
         started, sent = time.monotonic(), time.time()
         try:
             status, body = request(upstream, "GET", "/api/state")
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             upstream.close()
             raise LinkError(FAILED, f"its dashboard did not answer: {exc}") from exc
         if status != 200:
@@ -614,7 +620,7 @@ class RemoteLink:
         started = time.monotonic()
         try:
             status, _ = request(upstream, "GET", "/healthz", timeout=10.0)
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise LinkError(UNREACHABLE, f"it stopped answering ({exc})") from exc
         if status == 200:
             with self._lock:

@@ -553,7 +553,6 @@ class ControlHandler(BaseHTTPRequestHandler):
         if self.headers.get("If-None-Match") == etag:
             self.send_response(HTTPStatus.NOT_MODIFIED)
             self.send_header("ETag", etag)
-            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"

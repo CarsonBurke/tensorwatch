@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import http.client
 import re
+import select
 import socket
 import threading
 import time
@@ -263,15 +264,16 @@ class Upstream:
         host, port = self.address  # type: ignore[misc]
         return _TCPConnection("127.0.0.1" if host in ("0.0.0.0", "::") else host, port)
 
-    def acquire(self) -> tuple[http.client.HTTPConnection, bool]:
+    def acquire(self, *, fresh: bool = False) -> tuple[http.client.HTTPConnection, bool]:
         """A connection, and whether it was used before."""
-        now = time.monotonic()
-        with self._lock:
-            while self._idle:
-                since, conn = self._idle.pop()
-                if now - since < POOL_IDLE:
-                    return conn, True
-                conn.close()
+        if not fresh:
+            now = time.monotonic()
+            with self._lock:
+                while self._idle:
+                    since, conn = self._idle.pop()
+                    if now - since < POOL_IDLE and _socket_looks_idle(conn):
+                        return conn, True
+                    conn.close()
         return self._new(), False
 
     def release(self, conn: http.client.HTTPConnection) -> None:
@@ -291,6 +293,19 @@ class Upstream:
 
 class UpstreamError(Exception):
     """The upstream could not be reached or sent no valid response."""
+
+
+def _socket_looks_idle(conn: http.client.HTTPConnection) -> bool:
+    """True when a pooled socket is still open with no pending EOF or stray bytes."""
+    sock = conn.sock
+    if sock is None:
+        return False
+    try:
+        poller = select.poll()
+        poller.register(sock, select.POLLIN | select.POLLERR | select.POLLHUP)
+        return not poller.poll(0)
+    except (OSError, ValueError):
+        return False
 
 
 def _connection_tokens(headers: Iterable[tuple[str, str]]) -> set[str]:
@@ -341,7 +356,12 @@ def read_body(handler: BaseHTTPRequestHandler, limit: int = MAX_REQUEST_BODY) ->
         handler.close_connection = True
         send_text(handler, HTTPStatus.LENGTH_REQUIRED, "a Content-Length is required")
         return None
-    raw = handler.headers.get("Content-Length")
+    values = handler.headers.get_all("Content-Length") or []
+    if len(values) > 1 and len({v.strip() for v in values}) > 1:
+        handler.close_connection = True
+        send_text(handler, HTTPStatus.BAD_REQUEST, "conflicting Content-Length headers")
+        return None
+    raw = values[0] if values else None
     length = 0 if raw is None else content_length(raw)
     if length is None:
         handler.close_connection = True
@@ -351,7 +371,13 @@ def read_body(handler: BaseHTTPRequestHandler, limit: int = MAX_REQUEST_BODY) ->
         handler.close_connection = True
         send_text(handler, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "request body too large")
         return None
-    return handler.rfile.read(length) if length else b""
+    if not length:
+        return b""
+    data = handler.rfile.read(length)
+    if len(data) != length:
+        handler.close_connection = True
+        return None
+    return data
 
 
 def send_text(
@@ -390,7 +416,7 @@ def _send(
 ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
     """Send the request and read the response head, retrying a stale connection once."""
     for attempt in (1, 2):
-        conn, reused = upstream.acquire()
+        conn, reused = upstream.acquire(fresh=attempt > 1)
         try:
             conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
             for key, value in headers:
@@ -444,7 +470,7 @@ def relay(
     try:
         reusable = _stream(handler, response, rewrite_location, append)
     finally:
-        if reusable and not response.will_close:
+        if reusable and not response.will_close and response.isclosed():
             upstream.release(conn)
         else:
             conn.close()
@@ -476,7 +502,7 @@ def _stream(
 
     chunked = False
     if no_body:
-        if length is not None:
+        if length is not None and response.status != 204:
             handler.send_header("Content-Length", length)
     elif length is not None and not response.chunked:
         handler.send_header("Content-Length", length)
@@ -488,7 +514,11 @@ def _stream(
         handler.close_connection = True
     handler.end_headers()
     if no_body:
-        return True
+        # Close http.client's response so a pooled keep-alive connection returns
+        # to _CS_IDLE; never reuse a connection if a non-compliant upstream sent
+        # chunked framing on a bodyless response.
+        response.close()
+        return not response.chunked
 
     writer = handler.wfile
     try:
@@ -500,9 +530,14 @@ def _stream(
                 writer.write(b"".join((b"%X\r\n" % len(data), data, b"\r\n")))
             else:
                 writer.write(data)
+        if not response.chunked and response.length:
+            # Upstream closed before sending all Content-Length bytes: signal
+            # truncation to the client by closing rather than leaving it hanging.
+            handler.close_connection = True
+            return False
         if chunked:
             writer.write(b"0\r\n\r\n")
-    except (http.client.IncompleteRead, OSError):
+    except (http.client.HTTPException, OSError):
         # The response is cut short on one side or the other; the framing can
         # no longer be finished, so neither connection is reusable.
         handler.close_connection = True

@@ -205,6 +205,22 @@ def _fake_board() -> FakeBoard:
             if self.path == "/longpoll":
                 time.sleep(1.0)
                 return self._send(200, b"late")
+            if self.path == "/not-modified":
+                self.send_response(304)
+                self.send_header("ETag", 'W/"abc"')
+                self.end_headers()
+                return
+            if self.path == "/no-content":
+                self.send_response(204)
+                self.end_headers()
+                return
+            if self.path == "/truncated":
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.close_connection = True
+                self.end_headers()
+                self.wfile.write(b"short")
+                return
             return self._send(404, b"no such page")
 
         def do_POST(self):
@@ -607,3 +623,68 @@ def test_a_disconnected_remote_explains_itself_and_can_be_retried(boards):
     response, body = request(port, "localhost", path="/api/remotes/down/retry", method="POST", body=b"")
     assert response.status == 200
     assert boards["federation"].links["down"].retried == 1
+
+
+def test_bodyless_responses_over_remote_keepalive_do_not_poison_pool(boards):
+    port = boards["port"]
+    # 304, 204, and HEAD over a keep-alive remote link must close the upstream
+    # HTTPResponse cleanly so the very next request reusing that pooled socket
+    # succeeds instead of hitting ResponseNotReady -> 502.
+    response, body = request(port, "gpu-runs.gpu.localhost", path="/not-modified")
+    assert (response.status, body) == (304, b"")
+    assert response.getheader("ETag") == 'W/"abc"'
+
+    response, body = request(port, "gpu-runs.gpu.localhost", path="/ok")
+    assert (response.status, body) == (200, b"ok")
+
+    response, body = request(port, "gpu-runs.gpu.localhost", path="/no-content")
+    assert (response.status, body) == (204, b"")
+    assert response.getheader("Content-Length") is None
+
+    response, body = request(port, "gpu-runs.gpu.localhost", path="/ok")
+    assert (response.status, body) == (200, b"ok")
+
+    response, body = request(port, "gpu-runs.gpu.localhost", path="/ok", method="HEAD")
+    assert (response.status, body) == (200, b"")
+
+    response, body = request(port, "gpu-runs.gpu.localhost", path="/ok")
+    assert (response.status, body) == (200, b"ok")
+
+
+def test_truncated_fixed_length_upstream_closes_client_and_keeps_pool_clean(boards):
+    port = boards["port"]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/truncated", headers={"Host": "cleanrl.localhost"})
+        resp = conn.getresponse()
+        assert resp.status == 200
+        with pytest.raises(http.client.IncompleteRead) as exc:
+            resp.read()
+        assert exc.value.partial == b"short"
+    finally:
+        conn.close()
+
+    response, body = request(port, "cleanrl.localhost", path="/ok")
+    assert (response.status, body) == (200, b"ok")
+
+
+def test_post_recovers_when_idle_pooled_sockets_were_closed_by_peer(boards):
+    port = boards["port"]
+    # Prime the remote keep-alive pool, then close the server side of idle sockets.
+    response, body = request(port, "gpu-runs.gpu.localhost", path="/ok")
+    assert (response.status, body) == (200, b"ok")
+    upstream = boards["federation"].links["gpu"].upstream
+    with upstream._lock:
+        for _, conn in upstream._idle:
+            conn.sock.shutdown(socket.SHUT_RDWR)
+    # A non-idempotent POST must discard the dead idle socket in acquire() and succeed.
+    response, body = request(
+        port,
+        "gpu-runs.gpu.localhost",
+        path="/ok",
+        method="POST",
+        body=b'{"x":1}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert response.status == 200
+    assert json.loads(body)["got"] == '{"x":1}'
