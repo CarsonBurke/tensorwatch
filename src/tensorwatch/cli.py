@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import resource
@@ -20,14 +21,16 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from . import __version__, activity, desktop, discover, httpd, queue, registry, remote, service
+from . import __version__, activity, desktop, discover, httpd, queue, registry, remote, service, share
 from .config import (
     AUTOSTART_MODES,
     DEFAULT_REMOTE_COMMAND,
     NAME_RE,
     REMOTE_NAME_RE,
+    SHARE_PORTS,
     Config,
     ConfigError,
+    ShareSpec,
     config_path,
     load,
     log_dir,
@@ -1021,6 +1024,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  ! {service.unit_path()} is from an older version that runs from login on; "
               "run `tensorwatch install-service`")
 
+    if cfg.share is not None:
+        print(f"queue page   {cfg.share.url}/ for {', '.join(cfg.share.users)}")
+        try:
+            issue = share.problem(cfg.share, cfg.server.port)
+        except share.ShareError as exc:
+            issue = str(exc)
+        if issue:
+            problems += 1
+            print(f"  ! {issue}")
+
     for spec in cfg.boards:
         binary = shutil.which(spec.command[0]) if not os.path.isabs(spec.command[0]) else spec.command[0]
         issues = []
@@ -1282,6 +1295,89 @@ class _stdout_to_stderr:
 # ---------------------------------------------------------------------- parser
 
 
+def cmd_share(args: argparse.Namespace) -> int:
+    """Publish the queue page on the tailnet, for the listed Tailscale users."""
+    path = config_path()
+    registry.ensure(path)
+    cfg = load(path)
+    if not cfg.queue.enabled:
+        return _fail("the queue is turned off ([queue] enabled = false), so there is nothing to share")
+    if cfg.server.host not in ("127.0.0.1", "localhost"):
+        return _fail(f"Tailscale forwards to 127.0.0.1, but [server] host is {cfg.server.host!r}")
+    node = share.node()
+    # A page that is up stays where it is unless told to move. Above all it does
+    # not turn to HTTPS by itself, which would publish the machine's name.
+    before = cfg.share
+    scheme = args.scheme or (before.scheme if before else "https")
+    if scheme == "https" and not node.https:
+        return _fail("this tailnet has no HTTPS certificates; enable them in the Tailscale admin "
+                     "console (DNS page), or use --http. Tailscale encrypts the connection either way")
+    default = SHARE_PORTS[scheme]
+    port = args.port or (before.address[1] if before and before.scheme == scheme else default)
+    url = f"{scheme}://{node.host}" + (f":{port}" if port != default else "")
+    users = args.user or (list(before.users) if before else [node.login] if node.login else [])
+    if not users:
+        return _fail("this machine is tagged, so it has no owner; name the logins to allow with --user")
+
+    cfg = _set_share(path, ShareSpec(url=url, users=tuple(users)))
+    assert cfg.share is not None
+    # HTTP and HTTPS cannot share a port, so there the old page goes first.
+    swap = before is not None and before.address == cfg.share.address and before.url != url
+    try:
+        if swap:
+            share.stop(before, cfg.server.port)
+        share.start(cfg.share, cfg.server.port)
+    except BaseException:
+        _set_share(path, before)
+        if swap:
+            with contextlib.suppress(share.ShareError):
+                share.start(before, cfg.server.port)
+        raise
+    reloaded = _notify_reload(cfg)
+    if before is not None and before.address != cfg.share.address:
+        try:
+            share.stop(before, cfg.server.port)
+        except share.ShareError as exc:
+            # Harmless: TensorWatch answers only at the new address now.
+            print(f"tensorwatch: the old address is still up: {exc}", file=sys.stderr)
+    print(f"queue page: {cfg.share.url}/")
+    print(f"allowed:    {', '.join(cfg.share.users)}")
+    if not reloaded and _manager_up(cfg):
+        print("The running TensorWatch did not reload; restart it with "
+              "`systemctl --user restart tensorwatch`")
+    if not service.installed():
+        print("The page only answers while TensorWatch runs; `tensorwatch install` starts it on use")
+    return 0
+
+
+def _set_share(path: Path, spec: ShareSpec | None) -> Config:
+    if spec is None:
+        return _apply(path, lambda text: registry.drop_table(text, "share"))
+    entry = {"url": spec.url, "users": list(spec.users)}
+    return _apply(path, lambda text: registry.set_table(text, "share", entry))
+
+
+def cmd_unshare(args: argparse.Namespace) -> int:
+    path = config_path()
+    spec = load(path).share
+    if spec is None:
+        print("the queue page is not shared")
+        return 0
+    # Access ends here, whatever state Tailscale is in.
+    cfg = _set_share(path, None)
+    if cfg.share is not None:
+        return _fail(f"cannot edit how {path} writes `share`; remove it by hand, then run this again")
+    if not _notify_reload(cfg) and _manager_up(cfg):
+        return _fail("removed [share], but the running TensorWatch did not reload, so the page is still up; "
+                     "run `systemctl --user restart tensorwatch`")
+    print("the queue page is no longer shared")
+    try:
+        share.stop(spec, cfg.server.port)
+    except share.ShareError as exc:
+        return _fail(f"TensorWatch refuses its visitors now, but the address may still be up: {exc}")
+    return 0
+
+
 def cmd_queue(args: argparse.Namespace) -> int:
     """One-shot view of the mlq queue, straight from the mlqd socket."""
     cfg = load()
@@ -1431,6 +1527,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_queue.add_argument("--json", action="store_true")
     p_queue.set_defaults(func=cmd_queue)
 
+    p_share = sub.add_parser(
+        "share", help="open the queue page to your other devices, over Tailscale")
+    p_share.add_argument("--user", action="append", metavar="LOGIN",
+                         help="Tailscale login to allow (repeatable; default: this machine's owner)")
+    p_share.add_argument("--port", type=int, help="port on the tailnet (default 443, or 80 with --http)")
+    scheme = p_share.add_mutually_exclusive_group()
+    scheme.add_argument("--https", dest="scheme", action="store_const", const="https",
+                        help="use an HTTPS certificate (default for a new page)")
+    scheme.add_argument("--http", dest="scheme", action="store_const", const="http",
+                        help="use no certificate; Tailscale encrypts the connection either way")
+    p_share.set_defaults(func=cmd_share)
+
+    p_unshare = sub.add_parser("unshare", help="stop sharing the queue page")
+    p_unshare.set_defaults(func=cmd_unshare)
+
     p_scan = sub.add_parser("scan", help="find logdirs under a directory")
     p_scan.add_argument("root")
     p_scan.add_argument("--depth", type=int, default=4)
@@ -1477,7 +1588,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 128 + 13
     except ConfigError as exc:
         return _fail(str(exc))
-    except registry.RegistryError as exc:
+    except (registry.RegistryError, share.ShareError) as exc:
         return _fail(str(exc))
     except KeyboardInterrupt:
         return 130

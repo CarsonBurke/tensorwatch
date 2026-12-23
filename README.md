@@ -92,7 +92,7 @@ When [mlq](https://github.com/CarsonBurke/mlqueue) is running, the sidebar
 shows running GPU jobs and which boards they belong to. Select **Show full
 queue** or press `Shift`+`Q` to expand the list and its controls inside the
 sidebar. The overview has the whole queue. [Manage the queue](#manage-the-queue)
-covers the controls.
+covers the controls and how to reach them from a phone.
 
 Removing a board unregisters it and leaves its logdir on disk. Use the **Undo**
 toast to restore the registry entry, including its port and comments.
@@ -122,6 +122,34 @@ what each one waits for and what running jobs use. From there you can:
 
 <http://127.0.0.1:6005/queue> is the same list without the boards. Checking it
 doesn't start any TensorBoards.
+
+### Use it from your phone
+
+If your devices are on the same [Tailscale](https://tailscale.com) network,
+publish the queue page to them:
+
+```bash
+tensorwatch share
+```
+
+It prints an address such as `https://gpu-box.example.ts.net/`, which you can
+add to your phone's home screen. The queues of your remotes are on it too, so
+one machine is enough.
+
+- Only you can open it: the Tailscale user who owns this machine. To choose
+  who can, name every login with `--user` (repeatable). Anyone you add can
+  stop jobs, too.
+- Only the queue is published: job names, the name of each job's folder, and
+  how jobs are doing. Boards, logs, full paths, and TensorWatch's own controls
+  stay on this machine.
+- HTTPS certificates are listed in public logs, so the first one makes the
+  machine's tailnet name public. `--http` avoids that; Tailscale still encrypts
+  the connection, but the page can't be installed as an app on Android.
+- If something else is on port 443, pick another with `--port 8443`.
+- Running `share` again keeps the address unless you pass `--port`, `--http`, or
+  `--https`.
+
+`tensorwatch unshare` takes the page down.
 
 ## Watch another machine
 
@@ -194,6 +222,10 @@ autostart = "always"
 name = "nvidia-desktop"
 ssh = "desktop"
 label = "NVIDIA desktop"
+
+[share]
+url = "https://gpu-box.example.ts.net"
+users = ["you@example.com"]
 ```
 
 A board's port is stored in the registry and stays internal: browsers reach
@@ -203,7 +235,9 @@ UI state under the old name. Settings saved before TensorWatch served boards
 this way stay with the old direct port addresses and aren't carried over.
 
 A remote's settings are `name`, `ssh`, `label`, `command` (how its shell runs
-TensorWatch, `tensorwatch` by default), and `enabled`.
+TensorWatch, `tensorwatch` by default), and `enabled`. `[share]` is written by
+`tensorwatch share`. You can edit `users` by hand, but use the command to change
+the address, because Tailscale has to know it too.
 
 Board settings include `logdir_spec`, `samples_per_plugin`, `args`, `command`,
 `cwd`, `env`, `description`, `enabled`, and `idle_timeout`. The dashboard keeps
@@ -223,6 +257,7 @@ Set `[queue] enabled = false` and restart TensorWatch to hide mlq.
 | `logs NAME [-f]` | Read or follow a board's TensorBoard output |
 | `open [NAME \| NAME@REMOTE]` | Open the dashboard or a board in an app window |
 | `queue` | Show the mlq queue as TensorWatch sees it |
+| `share [--user LOGIN…] [--port N] [--http \| --https]` / `unshare` | Publish the queue page on your tailnet / take it down |
 | `remote add NAME --ssh DEST [--label TEXT]` | Register another machine and check the connection |
 | `remote list` / `remote check [NAME…]` | List remotes and their state / connect once and report |
 | `remote set NAME [--ssh] [--label] [--command] [--enable \| --disable]` | Change a remote |
@@ -249,7 +284,8 @@ Run `tensorwatch <command> --help` for flags.
   prefer a remote or an SSH tunnel. TensorWatch answers only loopback names
   (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`), so a web page can't reach
   it through DNS rebinding. Each board is its own origin, so one board's page
-  can't read another board or drive TensorWatch.
+  can't read another board or drive TensorWatch. It also refuses requests that
+  passed through a reverse proxy, except those `tensorwatch share` sets up.
 - If a remote shows as unreachable, run `tensorwatch remote check NAME` for
   ssh's own error, and `ssh DEST true` to try the login by hand.
 - Run `python3 -m pytest tests -q` from the checkout to run the tests.
