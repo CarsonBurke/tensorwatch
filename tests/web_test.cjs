@@ -6,7 +6,13 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const source = fs.readFileSync(path.join(__dirname, "../src/tensorwatch/web/app.js"), "utf8");
+/** A page's scripts, in the order its HTML loads them. */
+const scripts = (page) => {
+  const web = path.join(__dirname, "../src/tensorwatch/web");
+  const html = fs.readFileSync(path.join(web, page), "utf8");
+  return [...html.matchAll(/<script src="\/static\/([^"]+)">/g)]
+    .map(([, name]) => fs.readFileSync(path.join(web, name), "utf8"));
+};
 
 /** Just enough DOM for the dashboard to build rows, dialogs and toasts. */
 function fakeElement(tag = "div") {
@@ -68,11 +74,18 @@ function fakeElement(tag = "div") {
     /** Text of this node and everything under it, for assertions. */
     get text() { return el.textContent + el.children.map((child) => child.text).join(""); },
     find: (test) => (test(el) ? el : el.children.map((child) => child.find(test)).find(Boolean)),
+    findAll: (test) => [...(test(el) ? [el] : []), ...el.children.flatMap((child) => child.findAll(test))],
+    /** Only what the pages ask for: elements carrying one data attribute. */
+    querySelectorAll(selector) {
+      const [, name] = /^\[data-([a-z-]+)\]$/.exec(selector);
+      const key = name.replace(/-(.)/g, (_, letter) => letter.toUpperCase());
+      return el.findAll((node) => node !== el && node.dataset[key] !== undefined);
+    },
   };
   return el;
 }
 
-function dashboard(selected = "short", routes = () => undefined) {
+function dashboard(selected = "short", routes = () => undefined, page = "index.html") {
   let now = 0;
   let nextTimer = 0;
   const timers = new Map();
@@ -90,8 +103,21 @@ function dashboard(selected = "short", routes = () => undefined) {
     createTextNode: (text) => Object.assign(fakeElement("#text"), { textContent: text }),
     addEventListener: (event, callback) => listeners.set(event, callback),
   };
+  /** The event streams the page opened. */
+  const streams = [];
+  class EventSource {
+    static CLOSED = 2;
+    static OPEN = 1;
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      streams.push(this);
+    }
+    close() { this.readyState = 2; }
+  }
   const context = vm.createContext({
     document,
+    EventSource,
     location: { protocol: "http:", port: "6005" },
     localStorage: { getItem: () => selected, setItem() {}, removeItem() {} },
     requestAnimationFrame() {},
@@ -110,14 +136,17 @@ function dashboard(selected = "short", routes = () => undefined) {
       // A route may answer later, to exercise out-of-order responses.
       return Promise.resolve(routed).then((body = {}) => ({
         ok: !body.error,
-        statusText: "error",
+        status: body.status || 500,
+        statusText: "",  // as over HTTP/2
         json: () => Promise.resolve(body),
         text: () => Promise.resolve(typeof body === "string" ? body : ""),
       }));
     },
   });
-  vm.runInContext(source, context);
+  if (page === "queue.html") context.window = { addEventListener: (event, callback) => listeners.set(event, callback) };
+  for (const source of scripts(page)) vm.runInContext(source, context);
   return {
+    streams,
     requests,
     el: (id) => document.getElementById(id),
     update(boards, extra = {}) {
@@ -496,7 +525,9 @@ test("holding Enter on the add form registers the logdir once", async () => {
 
 const queueOf = (running, queued) => ({ connected: true, running, queued, active_leases: running.length, effective_limit: 2 });
 const job = (id, fields) => ({ id, name: `job${id}`, state: "queued", boards: [], project: "p", cwd: "/", since: 0,
-  queued_at: 0, ...fields });
+  queued_at: 0, reason: "", wait: "queued", attempts: "1/1", ...fields });
+/** A snapshot from a TensorWatch that can also pause, release and retry. */
+const fullQueue = (fields = {}) => ({ ...queueOf([], []), attention: [], recent: [], paused: false, ...fields });
 
 test("every icon drawn in the sidebar and overview exists", () => {
   const app = dashboard("short");
@@ -568,16 +599,16 @@ test("a queued job that starts needs a fresh confirmation to stop", () => {
 test("stopping a job takes a second click, and the first one wears off", async () => {
   const app = dashboard("", (method, url) => (url.startsWith("/api/queue/") ? { ok: true } : undefined));
   app.update([], { queue: queueOf([job(7, { state: "running" })], []) });
-  app.run('cancelJob("7")');
+  app.run('rowAction("7")');
   assert.equal(app.requests.filter(({ url }) => url.startsWith("/api/queue/")).length, 0);
   app.advance(3000);
-  app.run('cancelJob("7")');
+  app.run('rowAction("7")');
   assert.equal(app.requests.filter(({ url }) => url.startsWith("/api/queue/")).length, 0);
-  app.run('cancelJob("7")');
+  app.run('rowAction("7")');
   await settle();
   assert.deepEqual(app.requests.filter(({ url }) => url.startsWith("/api/queue/")).map(({ url }) => url),
     ["/api/queue/7/cancel"]);
-  assert.match(app.el("toasts").text, /Stopping #7 job7/);
+  assert.match(app.el("toasts").text, /Stopping job7/);
 });
 
 test("the open board's mode switch posts the new policy and ignores the current one", () => {
@@ -706,7 +737,8 @@ test("a start timeout reads as a timeout, not as the SIGTERM that ended it", () 
 test("jobs without timestamps show a dash, not a nonsense age", () => {
   const app = dashboard("");
   app.update([], { queue: queueOf([job(1, { state: "running", since: null })], [job(2, { queued_at: null })]) });
-  const text = app.run("queueTable(queues[0])").text;
+  const text = app.run("jobList(queues[0])").text;
+  assert.match(text, /job1.*job2/);
   assert.doesNotMatch(text, /NaN|days/);
 });
 
@@ -814,7 +846,7 @@ test("each machine's queue is listed under it, and cancelling goes to the right 
   ["[This machine]", "Running", "job7", "[GPU box]", "Running", "job7", "Waiting", "job8"]);
   // Same job id on both machines: distinct rows, and the remote's goes to the remote.
   assert.equal(app.run("jobRows.size"), 3);
-  app.run('cancelJob("7@gpu"); cancelJob("7@gpu")');
+  app.run('rowAction("7@gpu"); rowAction("7@gpu")');
   await settle();
   assert.deepEqual(app.requests.filter(({ url }) => url.includes("/queue/")).map(({ url }) => url),
     ["/api/remotes/gpu/api/queue/7/cancel"]);
@@ -830,4 +862,204 @@ test("a remote queue reads as offline while its link is down", () => {
   app.run("toggleQueueExpanded(); render()");
   assert.match(app.el("queue-jobs").text, /GPU box: mlq isn't responding/);
   assert.equal(app.run('queueOf(jobByKey("1@gpu")).snapshot.connected'), false);
+});
+
+/* --------------------------------------------------------- the list of jobs */
+
+const buttons = (node) => node.findAll((child) => child.tag === "button").map((child) => child.text);
+const press = (node, label) => {
+  const found = node.find((child) => child.tag === "button" && child.text === label);
+  assert.ok(found, `no ${label} button among ${buttons(node).join(", ")}`);
+  found.fire("click");
+};
+const queueCalls = (app) => app.requests.filter(({ method }) => method === "POST").map(({ url }) => url);
+const accept = (method) => (method === "POST" ? { ok: true } : undefined);
+
+test("the job list offers what each job's state allows, and says what it waits for", async () => {
+  const app = dashboard("", accept);
+  app.update([], { queue: fullQueue({
+    attention: [job(1, { state: "needs_attention" })],
+    running: [job(2, { state: "running", since: Date.now() / 1000 - 400, cpu: 312.4, vram: 3 * 2 ** 30 }), job(3, { state: "running", cancelling: true })],
+    queued: [job(4, { wait: "after job2" }), job(5, { state: "held", wait: "held" })],
+    recent: [job(6, { state: "failed", outcome: "exit code 1", finished_at: Date.now() / 1000 - 60 }), job(7, { state: "succeeded" })],
+  }) });
+  const list = app.run("jobList(queues[0])");
+  assert.deepEqual(list.findAll((node) => node.tag === "h4").map((node) => node.text),
+    ["Lost contact1", "Running2", "Up next1", "Held1", "Recent2"]);
+  const rows = Object.fromEntries(list.findAll((node) => node.tag === "li").map((node) => [node.dataset.job, node]));
+  assert.deepEqual(Object.values(rows).map(buttons),
+    [["Cancel"], ["Stop"], [], ["Cancel"], ["Release", "Cancel"], ["Retry"], []]);
+  assert.match(rows[1].text, /mlq recover/);
+  assert.match(rows[2].text, /6 min.*312% CPU · 3.0 GB VRAM/);
+  assert.match(rows[3].text, /stopping/);
+  assert.match(rows[4].text, /after job2/);
+  assert.match(rows[6].text, /Failed.*exit code 1.*1 min/);
+
+  press(rows[5], "Release");
+  press(rows[6], "Retry");
+  app.run('togglePaused("")');
+  await settle();
+  assert.deepEqual(queueCalls(app), ["/api/queue/5/release", "/api/queue/6/retry", "/api/queue/pause"]);
+});
+
+test("cancelling says what it costs, and a double tap is not an answer", async () => {
+  const app = dashboard("", accept);
+  const running = job(2, { state: "running", since: Date.now() / 1000 - 400 });
+  app.update([], { queue: fullQueue({ running: [running] }) });
+  const row = () => app.run("jobList(queues[0])").find((node) => node.tag === "li");
+  press(row(), "Stop");
+  assert.match(row().text, /This ends the run 6 min in\./);
+  assert.deepEqual(buttons(row()), ["Stop run", "Keep"]);
+  press(row(), "Stop run");
+  assert.deepEqual(queueCalls(app), []);
+
+  press(row(), "Keep");
+  assert.deepEqual(buttons(row()), ["Stop"]);
+
+  press(row(), "Stop");
+  app.run("confirmingSince -= 1000");
+  press(row(), "Stop run");
+  press(row(), "Stop");  // asked again while the first is on its way: no second question is answered
+  await settle();
+  assert.deepEqual(queueCalls(app), ["/api/queue/2/cancel"]);
+  assert.equal(app.requests.at(-1).body.state, "running");
+});
+
+test("a question about a waiting job is dropped once it runs", () => {
+  const app = dashboard("");
+  app.update([], { queue: fullQueue({ queued: [job(2, {})] }) });
+  app.run('askCancel(jobByKey("2"))');
+  app.update([], { queue: fullQueue({ running: [job(2, { state: "running" })] }) });
+  assert.deepEqual(buttons(app.run("jobList(queues[0])")), ["Stop"]);
+});
+
+test("a paused queue says so and offers to resume", async () => {
+  const app = dashboard("", accept);
+  app.update([], { queue: fullQueue({ paused: true }) });
+  assert.match(app.run("jobList(queues[0])").text, /queue is paused.*Nothing running or waiting/s);
+  press(app.run('queueHeading(queues[0], "Queue")'), "Resume");
+  app.run("render()");
+  press(app.el("queue-jobs"), "Resume the queue");  // the first request is still out
+  await settle();
+  assert.deepEqual(queueCalls(app), ["/api/queue/unpause"]);
+  assert.equal(app.run("queueWord(queues[0].snapshot)"), "paused");
+});
+
+test("an older remote's queue can be cancelled in and nothing else", () => {
+  const app = dashboard("");
+  const old = queueOf([job(1, { state: "running" })], [job(2, { state: "held", wait: undefined, reason: "held" }),
+    job(3, { wait: undefined, reason: "waiting_for_dependencies: jobs [1]" })]);
+  app.update([], { remotes: [remote({ queue: old })] });
+  const list = app.run("jobList(queues[0])");
+  assert.deepEqual(buttons(list), ["Stop", "Cancel", "Cancel"]);
+  assert.match(list.text, /waiting for dependencies/);
+  assert.deepEqual(buttons(app.run('queueHeading(queues[0], "Queue")')), []);
+});
+
+test("an offline queue offers nothing", () => {
+  const app = dashboard("");
+  app.update([], { queue: { ...fullQueue({ running: [job(1, { state: "running" })], queued: [job(2, { state: "held" })],
+    recent: [job(3, { state: "failed" })] }), connected: false, error: "gone" } });
+  assert.deepEqual(buttons(app.run("jobList(queues[0])")), []);
+  assert.deepEqual(buttons(app.run('queueHeading(queues[0], "Queue")')), []);
+});
+
+test("new readings are patched into the list where they stand", () => {
+  const app = dashboard("");
+  const show = (cpu) => {
+    app.update([board("a", 60)], { queue: fullQueue({ running: [job(1, { state: "running", cpu })] }) });
+    app.run("render()");
+    return app.el("view");
+  };
+  const page = show(100).children[0];
+  assert.equal(show(250).children[0], page);
+  assert.match(page.text, /250% CPU/);
+  assert.doesNotMatch(page.text, /100% CPU/);
+});
+
+/* --------------------------------------------------------- the queue's page */
+
+const frame = (fields = {}) => ({ data: JSON.stringify({ api: 1, now: Date.now() / 1000, remotes: [],
+  server: { hostname: "box" }, queue: fullQueue(), ...fields }) });
+
+test("the queue page shows every machine's queue by its own name, and why one is missing", async () => {
+  const app = dashboard("", accept, "queue.html");
+  assert.deepEqual(app.streams.map(({ url }) => url), ["/api/queue/events"]);
+  app.streams[0].onmessage(frame({
+    queue: fullQueue({ running: [job(1, { state: "running" })] }),
+    remotes: [
+      { name: "gpu", label: "GPU box", state: "connected", enabled: true, queue: fullQueue({ queued: [job(1, {})] }) },
+      { name: "far", label: "Far", state: "error", enabled: true, error: { kind: "auth", message: "denied" }, queue: null },
+      { name: "off", label: "Off", state: "off", enabled: false, queue: null },
+    ],
+  }));
+  app.run("render()");
+  const page = app.el("queues");
+  assert.deepEqual(page.findAll((node) => node.tag === "h3").map((node) => node.text), ["box", "GPU box", "Far"]);
+  assert.match(page.text, /SSH login refused\./);
+  assert.equal(app.run("document.title"), "1 running, 1 waiting · Queue");
+
+  app.run('askCancel(jobByKey("1@gpu")); confirmingSince = 0; render()');
+  press(app.el("queues"), "Cancel job");
+  await settle();
+  assert.deepEqual(queueCalls(app), ["/api/remotes/gpu/api/queue/1/cancel"]);
+});
+
+test("the queue page lets go of its stream while hidden and starts afresh", () => {
+  const app = dashboard("", undefined, "queue.html");
+  app.visible(false);
+  assert.equal(app.streams[0].readyState, 2);
+  app.visible(true);
+  assert.equal(app.streams.length, 2);
+  assert.equal(app.streams[1].readyState, 0);
+});
+
+test("a list from before the phone slept can't be acted on", () => {
+  const app = dashboard("", undefined, "queue.html");
+  const page = app.el("queues");
+  assert.equal(page.inert, true);
+  app.streams[0].onmessage(frame({ queue: fullQueue({ queued: [job(1, {})] }) }));
+  assert.equal(page.inert, false);
+  app.run('askCancel(jobByKey("1"))');
+  app.visible(false);
+  app.visible(true);
+  assert.equal(page.inert, true);
+  assert.equal(app.run("confirming"), null);
+  app.streams[1].onmessage(frame());
+  assert.equal(page.inert, false);
+  app.streams[1].onerror();
+  assert.equal(page.inert, true);
+});
+
+test("a queue page that lost its server says so", async () => {
+  const app = dashboard("", (method, url) => (url === "/api/queue" ? { error: true, status: 502 } : undefined), "queue.html");
+  app.streams[0].onmessage(frame());
+  app.streams[0].readyState = 2;
+  app.streams[0].onerror();
+  await settle();
+  app.run("render()");
+  assert.match(app.el("connection").text, /Not connected/);
+});
+
+test("the queue page says why it was refused and keeps trying", async () => {
+  const app = dashboard("", (method, url) => (url === "/api/queue" ? { error: "this Tailscale user may not see the queue", status: 403 } : undefined),
+    "queue.html");
+  app.streams[0].readyState = 2;
+  app.streams[0].onerror();
+  await settle();
+  app.run("render()");
+  assert.match(app.el("connection").text, /may not see the queue/);
+  app.advance(5000);
+  assert.equal(app.streams.length, 2);
+  app.streams[1].onmessage(frame());
+  app.run("render()");
+  assert.equal(app.el("connection").text, "");
+});
+
+test("ages follow the manager's clock when this device's is off", () => {
+  const app = dashboard("", undefined, "queue.html");
+  const now = Date.now() / 1000 + 3600;
+  app.streams[0].onmessage(frame({ now, queue: fullQueue({ running: [job(1, { state: "running", since: now - 120 })] }) }));
+  app.run("render()");
+  assert.match(app.el("queues").text, /2 min/);
 });

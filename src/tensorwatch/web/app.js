@@ -14,12 +14,11 @@
  *    front-end (tens of MB of heap plus its own polling) alive.
  *  - One SSE stream carries board state and the mlq queue; nothing polls.
  *  - Sidebar rows are created once and patched in place. The overview, status
- *    pages and queue table are rebuilt only when what they show changes, and
+ *    pages and job lists are rebuilt only when what they show changes, and
  *    elapsed times tick by patching their own text. Renders are coalesced into
  *    an animation frame, and everything stops while the window is hidden.
  */
 
-const $ = (id) => document.getElementById(id);
 const els = {
   boards: $("boards"),
   boardsCount: $("boards-count"),
@@ -69,7 +68,6 @@ const els = {
   suggestions: $("suggestions"),
   suggestionsMeta: $("suggestions-meta"),
   suggestionsList: $("suggestions-list"),
-  toasts: $("toasts"),
 };
 
 const ACTIVE_KEY = "tensorwatch.active";
@@ -83,8 +81,6 @@ const RAIL_KEY = "tensorwatch.rail";
  * is its name over there. Jobs carry a `key` the same way.
  */
 let state = { boards: [], queue: null, remotes: [], server: { keep_warm: 2, queue_visible: 5 } };
-/** Every machine's mlq queue: {machine, label, snapshot, base}, this machine's first. */
-let queues = [];
 let active = localStorage.getItem(ACTIVE_KEY) || null;
 let viewKey = "";
 let framePending = false;
@@ -98,7 +94,7 @@ let revealActive = true;
 let heartbeatTimer = null;
 let heartbeatKey = "";
 let queueExpanded = false;
-/** Queue job id -> confirmation state and timer. */
+/** Job key -> the timer that ends a sidebar button's confirmation, and what it would do. */
 const armed = new Map();
 /**
  * The log tail shown on the open status page and matched for hints:
@@ -120,36 +116,6 @@ const machineHeads = new Map();
 
 /* --------------------------------------------------------------- formatting */
 
-const nowSec = () => Date.now() / 1000;
-const capital = (text) => (text ? text[0].toUpperCase() + text.slice(1) : "");
-
-function fmtBytes(n) {
-  if (!n) return "–";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = n;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${value < 10 && unit > 0 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
-}
-
-/** A duration in the largest unit that reads naturally ("8s", "3 min", "2 h 5 min", "4 days"). */
-function dur(secs, long = false) {
-  const s = Math.max(0, secs);
-  if (s < 60) return `${Math.round(s)}s`;
-  if (s < 3600) return `${Math.floor(s / 60)} min`;
-  if (s < 172800) {
-    const hours = Math.floor(s / 3600);
-    const mins = Math.floor((s % 3600) / 60);
-    return long && mins ? `${hours} h ${mins} min` : `${hours} h`;
-  }
-  return `${Math.floor(s / 86400)} days`;
-}
-
-const fmtAge = (since) => (since ? dur(nowSec() - since) : "–");
-
 /** Shorten a path by whole folders, never mid-word: "~/…/cleanrl/runs". */
 function shortPath(path) {
   const parts = String(path || "").split("/");
@@ -161,9 +127,6 @@ function shortPath(path) {
 let boardIndex = new Map();
 let remoteIndex = new Map();
 const byName = (name) => boardIndex.get(name) || null;
-const allJobs = () => queues.flatMap((group) => [...group.snapshot.running, ...group.snapshot.queued]);
-const jobByKey = (key) => allJobs().find((job) => job.key === key) || null;
-const queueOf = (job) => queues.find((group) => group.machine === (job.remote || "")) || null;
 
 /* ---------------------------------------------------------------- machines */
 
@@ -171,30 +134,19 @@ const remoteNamed = (name) => (name ? remoteIndex.get(name) || null : null);
 const remoteOf = (board) => remoteNamed(board && board.remote);
 /** Whether requests to the board can get there now; this machine's always can. */
 const reachable = (board) => !board.remote || remoteOf(board)?.state === "connected";
-/** Where a machine's own API is reached from this dashboard. */
-const apiBase = (remote) => (remote ? `/api/remotes/${encodeURIComponent(remote)}` : "");
 /** A dashboard name split back into the board's own name and its machine. */
 function splitName(name) {
   const at = name.lastIndexOf("@");
   return at > 0 ? [name.slice(0, at), name.slice(at + 1)] : [name, null];
 }
 const titleOf = (board) => (board.remote ? `${board.short} on ${board.machine}` : board.name);
-const localLabel = () => "This machine";
+
 
 /** The board's own origin: TensorBoard keeps its settings per origin. */
 function boardURL(board) {
   const host = board.remote ? `${board.host}.${board.remote}` : board.host;
   return `${location.protocol}//${host}.localhost${location.port ? `:${location.port}` : ""}/`;
 }
-
-const REMOTE_PROBLEM = {
-  unreachable: "Unreachable",
-  auth: "SSH login refused",
-  host_key: "Host key not trusted",
-  missing: "TensorWatch not installed",
-  too_old: "TensorWatch too old",
-  failed: "Connection failed",
-};
 
 /** A remote's connection in a few words, for its header and tooltips. */
 function remoteWords(link) {
@@ -301,14 +253,6 @@ const MODE_HINT = {
   manual: "Runs only when you start it",
 };
 
-const REASONS = {
-  gpu_full: "Waiting for a free slot",
-  protected_drain: "Paused while a protected job drains",
-  protected_job: "A protected job holds the slots",
-  held: "On hold",
-};
-const reasonText = (reason) => REASONS[reason] || reason || "Waiting";
-
 /** When an on_demand board nobody is watching will be stopped, in epoch seconds. */
 function sleepsAt(board) {
   if (board.autostart !== "on_demand" || board.state !== "running") return null;
@@ -392,40 +336,8 @@ function hints(board, logText = "") {
 
 /* ---------------------------------------------------------------------- dom */
 
-/** Build an element: h("button", {class: "btn", onclick}, "text", child). */
-function h(tag, props = {}, ...children) {
-  const el = document.createElement(tag);
-  for (const [key, value] of Object.entries(props)) {
-    if (value === null || value === undefined || value === false) continue;
-    if (key === "class") el.className = value;
-    else if (key === "text") el.textContent = value;
-    else if (key === "title") el.title = value;
-    else if (key === "hidden") el.hidden = true;
-    else if (key.startsWith("on")) el.addEventListener(key.slice(2), value);
-    else if (key === "dataset") Object.assign(el.dataset, value);
-    else el.setAttribute(key, value === true ? "" : String(value));
-  }
-  for (const child of children.flat()) {
-    if (child === null || child === undefined || child === false || child === "") continue;
-    el.append(typeof child === "object" ? child : document.createTextNode(String(child)));
-  }
-  return el;
-}
-
 /** Left-to-right marks around a path shown in an rtl box (which clips its start, not its end). */
 const ltr = (text) => `\u200e${text}\u200e`;
-const code = (text) => h("code", { text });
-const kbd = (text) => h("kbd", { text });
-
-/** Elapsed time since `t`, kept current by `tick()` without a render. */
-const since = (t, long = false) =>
-  h("span", { dataset: long ? { since: t, long: "1" } : { since: t }, text: dur(nowSec() - t, long) });
-/** Time left until `t`; a retry that is due reads "a moment" until the next state frame. */
-const untilText = (secs) => (secs > 0.5 ? dur(secs) : "a moment");
-const until = (t) => h("span", { dataset: { until: t }, text: untilText(t - nowSec()) });
-/** Elapsed time with no timestamp to count from. */
-const sinceOrDash = (t, long = false) => (t ? since(t, long) : h("span", { text: "–" }));
-
 /**
  * Values that change every stats frame (memory, CPU, data age) are marked
  * `data-live` and patched where they stand, so the overview and status pages
@@ -443,6 +355,7 @@ const LIVE = {
 
 function patchLive(container) {
   if (typeof container.querySelectorAll !== "function") return;
+  patchJobs(container);
   const t = nowSec();
   for (const el of container.querySelectorAll("[data-live]")) {
     const [kind, id] = el.dataset.live.split(/:(.*)/s);
@@ -464,37 +377,8 @@ function patchLive(container) {
   }
 }
 
-function tick() {
-  if (typeof document.querySelectorAll !== "function") return;
-  const t = nowSec();
-  for (const el of document.querySelectorAll("[data-since]")) {
-    el.textContent = dur(t - Number(el.dataset.since), Boolean(el.dataset.long));
-  }
-  for (const el of document.querySelectorAll("[data-until]")) {
-    el.textContent = untilText(Number(el.dataset.until) - t);
-  }
-  for (const el of document.querySelectorAll("[data-limit-from]")) {
-    const fraction = Math.min(1, (t - Number(el.dataset.limitFrom)) / Number(el.dataset.limitSpan));
-    el.style.width = `${(fraction * 100).toFixed(0)}%`;
-  }
-}
-
 /* --------------------------------------------------------------------- api */
 
-async function request(method, path, body) {
-  const response = await fetch(path, {
-    method,
-    headers: body === undefined ? {} : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  if (!response.ok) {
-    const detail = await response.json().catch(() => ({}));
-    throw new Error(detail.error || response.statusText);
-  }
-  return response.json();
-}
-
-const post = (path, body) => request("POST", path, body);
 /** A board's API on whichever machine runs it. */
 function boardPath(name) {
   const [short, remote] = splitName(name);
@@ -524,125 +408,6 @@ function copy(text, what = `“${text}”`) {
   const clip = typeof navigator !== "undefined" && navigator.clipboard;
   if (!clip) return;
   clip.writeText(text).then(() => say(`Copied ${what}`), reportError);
-}
-
-/* ------------------------------------------------------------------- icons */
-
-// 24px grid, drawn as strokes so they take the text colour and stay crisp small.
-const ICONS = {
-  play: "M8 5.5v13l10.5-6.5z",
-  stop: "M7 7h10v10H7z",
-  pause: "M9 6v12M15 6v12",
-  circle: "M12 6.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z",
-  restart: "M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4.5v4.6h-4.6",
-  refresh: "M4.5 12a7.5 7.5 0 0 1 12.8-5.3L19.5 9M19.5 4.5V9H15M19.5 12a7.5 7.5 0 0 1-12.8 5.3L4.5 15M4.5 19.5V15H9",
-  log: "M6 3.5h8.5l3.5 3.5v13.5H6zM9.5 11h5M9.5 14.5h5M9.5 18h3",
-  external: "M13.5 5H19v5.5M19 5l-8 8M10 7H6v11h11v-4",
-  trash: "M5 7.5h14M10 7.5V5h4v2.5M7 7.5l.9 11.5h8.2L17 7.5",
-  plus: "M12 5.5v13M5.5 12h13",
-  close: "M6.5 6.5l11 11M17.5 6.5l-11 11",
-  home: "M3.5 10.5 12 3.5l8.5 7V20h-5.5v-6h-6v6H3.5z",
-  search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5",
-  command: "M9 6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3z",
-  side: "M4 4.5h16v15H4zM9.5 4.5v15",
-  wave: "M3 12h4l3-7 4 14 3-7h4",
-  pane: "M3.5 5h17v14h-17zM3.5 9.5h17",
-  moon: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z",
-  sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4",
-  more: "M5.5 12h.01M12 12h.01M18.5 12h.01",
-  copy: "M8.5 8.5h11v11h-11zM15.5 8.5v-4h-11v11h4",
-  alert: "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17zM12 7.5v5.5M12 16.5v.01",
-  bulb: "M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2.1h5c0-.9.4-1.6 1-2.1A6 6 0 0 0 12 3z",
-  chev: "M6 9l6 6 6-6",
-  check: "M5 12.5 9.5 17 19 7.5",
-  queue: "M4 6h16M4 12h16M4 18h10",
-};
-const SVG_NS = "http://www.w3.org/2000/svg";
-
-function icon(name) {
-  const svg = document.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("aria-hidden", "true");
-  svg.setAttribute("class", `icon i-${name}`);
-  const path = document.createElementNS(SVG_NS, "path");
-  path.setAttribute("d", ICONS[name]);
-  svg.append(path);
-  return svg;
-}
-
-/** Swap a button's icon only when it changes, so renders do not churn the DOM. */
-function setIcon(button, name) {
-  if (button.dataset.icon === name) return;
-  button.dataset.icon = name;
-  button.replaceChildren(icon(name));
-}
-
-function setLabel(button, label) {
-  if (button.title === label) return;
-  button.title = label;
-  button.setAttribute("aria-label", label);
-}
-
-function iconButton(name, label, handler, className = "icon-btn") {
-  const button = h("button", { type: "button", class: className, onclick: handler });
-  setIcon(button, name);
-  setLabel(button, label);
-  return button;
-}
-
-function textButton(label, handler, className = "") {
-  return h("button", { type: "button", class: className || null, onclick: handler, text: label });
-}
-
-/** A labelled status-page button, optionally with an icon and its shortcut. */
-function button(label, handler, { iconName = null, primary = false, key = null, act = null } = {}) {
-  // data-act lets a rebuilt page put the focus back on the same button.
-  return h("button", { type: "button", class: `btn${primary ? " primary" : ""}`, onclick: handler,
-    dataset: { act: act || (typeof label === "string" ? label : "") } },
-    iconName && icon(iconName), label, key && kbd(key));
-}
-
-/* ------------------------------------------------------------------ toasts */
-
-/**
- * A message that outlives the render that caused it, optionally with one action
- * (undo). Shown over the pane rather than in the sidebar: the sidebar's totals
- * line should not jump every time something is confirmed.
- */
-function toast(text, { kind = "info", ttl = 5000, action = null } = {}) {
-  const el = document.createElement("div");
-  el.className = `toast ${kind}`;
-  if (kind === "error") el.setAttribute("role", "alert");
-  const label = document.createElement("span");
-  label.textContent = text;
-  el.append(label);
-  let timer = null;
-  const dismiss = () => {
-    clearTimeout(timer);
-    el.remove();
-  };
-  if (action) {
-    el.append(textButton(action.label, () => {
-      dismiss();
-      action.run();
-    }));
-  }
-  el.append(iconButton("close", "Dismiss", dismiss));
-  el.dataset.kept = action ? "1" : "";
-  els.toasts.append(el);
-  // Keep the stack short, but never drop a pending undo to do it.
-  while (els.toasts.children.length > 4) {
-    const oldest = [...els.toasts.children].find((item) => !item.dataset.kept);
-    if (!oldest) break;
-    oldest.remove();
-  }
-  timer = setTimeout(dismiss, ttl);
-}
-
-const say = (text, ttl = 4000) => toast(text, { ttl });
-
-function reportError(err) {
-  toast(err && err.message ? err.message : String(err), { kind: "error", ttl: 9000 });
 }
 
 /* ------------------------------------------------------------------- panes */
@@ -915,7 +680,7 @@ function rowTitle(board, work, live, number) {
   }
   if (!live && (work.running.length || work.queued.length)) lines.push("mlq is offline; last known jobs:");
   for (const job of work.running) lines.push(`mlq #${job.id} ${job.name}: running for ${fmtAge(job.since)}`);
-  for (const job of work.queued) lines.push(`mlq #${job.id} ${job.name}: ${reasonText(job.reason).toLowerCase()}`);
+  for (const job of work.queued) lines.push(`mlq #${job.id} ${job.name}: ${waitText(job)}`);
   if (number && number <= 10) lines.push(`Press ${number % 10} to open`);
   return lines.join("\n");
 }
@@ -1115,21 +880,6 @@ const subHead = (id, text = id) => {
 /** machine -> {el, ...}: a machine's name, slots and errors above its jobs */
 const queueHeads = new Map();
 
-/** Several machines' queues, or another machine's alone, are labelled by machine. */
-const queuesGrouped = () => queues.length > 1 || Boolean(queues[0]?.machine);
-
-function slotBar(snapshot) {
-  const limit = snapshot.effective_limit;
-  return snapshot.connected && limit
-    ? h("span", { class: "slots", title: `${snapshot.active_leases} of ${limit} slots in use` },
-      ...Array.from({ length: Math.min(limit, 8) }, (_, i) => h("i", { class: i < snapshot.active_leases ? "on" : null })))
-    : null;
-}
-
-const queueWord = (snapshot) =>
-  !snapshot.connected ? "offline" : snapshot.admission_blocked ? "admission blocked" : `${snapshot.queued.length} waiting`;
-const queueTone = (snapshot) => (!snapshot.connected ? " bad" : snapshot.admission_blocked ? " warn" : "");
-
 /** A machine's line in the queue panel, and the notice when its mlq is unreachable. */
 function queueHead(group, grouped) {
   let head = queueHeads.get(group.machine);
@@ -1137,11 +887,12 @@ function queueHead(group, grouped) {
     const name = h("span", { class: "m-name" });
     const meta = h("span", { class: "sect-meta" });
     const error = h("div", { class: "queue-error" });
-    head = { el: h("div", { class: "rq-machine" }, name, h("span", { class: "grow" }), meta), name, meta, error, key: "" };
+    const pause = h("button", { type: "button", class: "more", onclick: () => togglePaused(group.machine) });
+    head = { el: h("div", { class: "rq-machine" }, name, h("span", { class: "grow" }), meta), name, meta, error, pause, key: "" };
     queueHeads.set(group.machine, head);
   }
   const { snapshot } = group;
-  const key = [group.label, snapshot.connected, snapshot.admission_blocked, snapshot.active_leases,
+  const key = [group.label, snapshot.connected, snapshot.paused, snapshot.admission_blocked, snapshot.active_leases,
     snapshot.effective_limit, snapshot.queued.length, snapshot.error].join("|");
   if (head.key !== key) {
     head.key = key;
@@ -1153,6 +904,8 @@ function queueHead(group, grouped) {
     const who = grouped ? `${group.label}: mlq` : "mlq";
     head.error.textContent = `${who} isn't responding. Showing the last known state.${detail ? ` ${detail}` : ""}`;
     head.error.title = detail;
+    head.pause.replaceChildren(icon(snapshot.paused ? "play" : "pause"),
+      h("span", { text: snapshot.paused ? "Resume the queue" : "Pause the queue" }));
   }
   return head;
 }
@@ -1180,7 +933,7 @@ function renderQueue() {
   const waiting = queues.reduce((sum, group) => sum + group.snapshot.queued.length, 0);
   const offline = queues.filter((group) => !group.snapshot.connected).length;
   const metaKey = only
-    ? [only.connected, only.admission_blocked, only.active_leases, only.effective_limit, only.queued.length].join("|")
+    ? [only.connected, only.paused, only.admission_blocked, only.active_leases, only.effective_limit, only.queued.length].join("|")
     : `${waiting}|${offline}|${queues.length}`;
   if (els.queueMeta.dataset.key !== metaKey) {
     els.queueMeta.dataset.key = metaKey;
@@ -1213,13 +966,17 @@ function renderQueue() {
     for (const job of snapshot.queued) {
       (active && job.boards?.includes(active) ? mine : rest).push(job);
     }
-    const budget = Math.max(0, visible - snapshot.running.length - mine.length);
+    const budget = Math.max(0, visible - snapshot.attention.length - snapshot.running.length - mine.length);
     const shownRest = queueExpanded ? rest : rest.slice(0, budget);
     hidden += rest.length - shownRest.length;
     const add = (job) => {
       seen.add(job.key);
       nodes.push(jobRow(job, snapshot).el);
     };
+    if (snapshot.attention.length) {
+      nodes.push(subHead(`${machine}|Lost contact`, "Lost contact"));
+      snapshot.attention.forEach(add);
+    }
     if (snapshot.running.length) {
       nodes.push(subHead(`${machine}|Running`, "Running"));
       snapshot.running.forEach(add);
@@ -1233,6 +990,7 @@ function renderQueue() {
       nodes.push(subHead(`${machine}|${mine.length ? "Other jobs" : "Waiting"}`, mine.length ? "Other jobs" : "Waiting"));
       shownRest.forEach(add);
     }
+    if (canPause(snapshot) && (queueExpanded || snapshot.paused)) nodes.push(head.pause);
   }
   for (const [id] of jobRows) if (!seen.has(id)) jobRows.delete(id);
   for (const [id] of queueHeads) if (!heads.has(id)) queueHeads.delete(id);
@@ -1275,22 +1033,26 @@ function jobRow(job, snapshot) {
     const name = h("span", { class: "jname" });
     const when = h("span", { class: "when" });
     const link = h("button", { type: "button", class: "job", onclick: () => openJobBoard(job.key) }, glyph, name, when);
-    const cancel = h("button", { type: "button", class: "btn sm", onclick: () => cancelJob(job.key) });
-    const el = h("div", { class: "queue-job" }, link, cancel);
-    row = { el, link, cancel, glyph, name, when, key: "", actionKey: "" };
+    const action = h("button", { type: "button", class: "btn sm", onclick: () => rowAction(job.key) });
+    const el = h("div", { class: "queue-job" }, link, action);
+    row = { el, link, action, glyph, name, when, key: "", actionKey: "" };
     jobRows.set(job.key, row);
   }
-  const running = job.state === "running";
-  const tries = Number.parseInt(job.attempts, 10) || 0;
-  const aside = running
+  const running = isActive(job);
+  const lost = job.state === LOST_CONTACT;
+  const tries = triesOf(job);
+  const aside = job.cancelling ? "stopping…"
+    : lost ? "lost contact"
+    : running
     ? `${tries > 1 ? `try ${tries} · ` : ""}${job.since ? fmtAge(job.since) : ""}`
-    : job.state === "held" ? "on hold"
-      : job.reason === "protected_drain" ? "draining"
+    : job.state === "held" ? "held"
+      : job.reason.startsWith("protected_drain") ? "next"
         : job.priority ? `priority ${job.priority}` : "";
   const tag = job.board || (job.boards || [])[0] || "";
   const title = [
     `#${job.id} ${job.name}${job.remote ? ` on ${remoteNamed(job.remote)?.label || job.remote}` : ""}`,
-    running ? (job.since ? `Running for ${dur(nowSec() - job.since, true)}` : "Running") : reasonText(job.reason),
+    running ? (job.since ? `Running for ${dur(nowSec() - job.since, true)}` : "Running")
+      : lost ? LOST_HINT : capital(waitText(job)),
     running && tries > 1 ? `Attempt ${job.attempts}` : "",
     `${tag ? `Board: ${splitName(tag)[0]}` : `Project: ${job.project}`} · ${job.cwd}`,
     snapshot.connected ? "" : "mlq is offline; this is the last known state",
@@ -1302,22 +1064,29 @@ function jobRow(job, snapshot) {
     row.link.className = `job ${job.state}${linked ? " linked" : ""}`;
     row.link.disabled = !linked;
     row.link.title = title;
-    row.glyph.replaceChildren(icon(running ? "play" : job.state === "held" ? "pause" : "circle"));
+    row.glyph.replaceChildren(icon(running ? "play" : lost ? "alert" : job.state === "held" ? "pause" : "circle"));
     row.name.textContent = job.name;
     row.when.textContent = aside;
   }
-  const confirm = isJobArmed(job);
-  const action = running ? "Stop" : "Cancel";
-  const hideAction = !queueExpanded || !snapshot.connected;
-  const actionKey = [hideAction, confirm, action, job.name].join("|");
+  const verb = sidebarVerb(job, snapshot);
+  const confirm = isJobArmed(job, verb);
+  const hideAction = !queueExpanded || !verb;
+  const actionKey = [hideAction, confirm, verb, job.name].join("|");
   if (row.actionKey !== actionKey) {
     row.actionKey = actionKey;
-    row.cancel.hidden = hideAction;
-    row.cancel.classList.toggle("confirm", confirm);
-    row.cancel.textContent = confirm ? `${action}?` : action;
-    setLabel(row.cancel, `${action}${confirm ? " confirmation for" : ""} job #${job.id} ${job.name}`);
+    row.action.hidden = hideAction;
+    row.action.classList.toggle("confirm", confirm);
+    row.action.textContent = confirm ? `${verb}?` : verb;
+    setLabel(row.action, `${verb}${confirm ? " confirmation for" : ""} job #${job.id} ${job.name}`);
   }
   return row;
+}
+
+/** The one button a sidebar row has room for; the overview has the others. */
+function sidebarVerb(job, snapshot) {
+  if (!canCancel(job, snapshot)) return "";
+  if (job.state === "held" && managed(snapshot)) return "Release";
+  return isActive(job) ? "Stop" : "Cancel";
 }
 
 function openJobBoard(key) {
@@ -1327,89 +1096,28 @@ function openJobBoard(key) {
 }
 
 /** Kill and cancel take a second click within 3 s; a stray click costs a job hours. */
-const isJobArmed = (job) => armed.get(job.key)?.running === (job.state === "running");
+const isJobArmed = (job, verb) => Boolean(verb) && armed.get(job.key)?.verb === verb;
 
-function cancelJob(key) {
+function rowAction(key) {
   const job = jobByKey(key);
   const group = job && queueOf(job);
-  if (!job || !group?.snapshot.connected) return;
-  const running = job.state === "running";
-  clearTimeout(armed.get(key)?.timer);
-  if (!isJobArmed(job)) {
-    const timer = setTimeout(() => {
-      armed.delete(key);
-      viewKey = "";
-      schedule();
-    }, 3000);
-    armed.set(key, { running, timer });
-    viewKey = "";
-    schedule();
+  const verb = group ? sidebarVerb(job, group.snapshot) : "";
+  if (!verb) return;
+  if (verb === "Release") {
+    queueAct(group, "release", job);
     return;
   }
-  armed.delete(key);
-  viewKey = "";
-  post(`${group.base}/api/queue/${job.id}/cancel`)
-    .then(() => say(running ? `Stopping #${job.id} ${job.name}. Its slot frees up once it exits.` : `Cancelled #${job.id} ${job.name}`))
-    .catch(reportError);
+  clearTimeout(armed.get(key)?.timer);
+  if (isJobArmed(job, verb)) {
+    armed.delete(key);
+    queueAct(group, "cancel", job);
+  } else {
+    armed.set(key, { verb, timer: setTimeout(() => {
+      armed.delete(key);
+      schedule();
+    }, 3000) });
+  }
   schedule();
-}
-
-function queueTable(group) {
-  const { snapshot } = group;
-  const rows = [...snapshot.running, ...snapshot.queued].map((job) => {
-    const running = job.state === "running";
-    const tries = Number.parseInt(job.attempts, 10) || 0;
-    const tag = job.board || (job.boards || [])[0] || "";
-    const fraction = running && job.time_limit && job.since ? Math.min(1, (nowSec() - job.since) / job.time_limit) : null;
-    const isArmed = isJobArmed(job);
-    const details = running
-      ? (tries > 1 ? `Attempt ${job.attempts}` : "")
-      : job.state === "held" ? "Held until released"
-      : [reasonText(job.reason), job.priority ? `priority ${job.priority}` : ""].filter(Boolean).join(" · ");
-    return h("tr", { class: tag && byName(tag) ? "link" : null, tabindex: "0", dataset: { job: job.key },
-      onclick: (event) => { if (!event.target.closest?.("button")) openJobBoard(job.key); },
-      onkeydown: (event) => { if (event.key === "Enter" && event.target === event.currentTarget) openJobBoard(job.key); } },
-      h("td", {}, h("span", { class: `pill ${running ? "ok" : job.state === "held" ? "warn" : "soft"}`,
-        text: running ? "Running" : job.state === "held" ? "On hold" : "Waiting" })),
-      h("td", {}, h("b", { style: "font-weight:500", text: job.name }), " ", h("span", { class: "muted", text: `#${job.id}` })),
-      h("td", {}, tag && byName(tag)
-        ? h("button", { type: "button", class: "boardlink", text: byName(tag).short, dataset: { act: `open:${job.key}` }, onclick: () => select(tag) })
-        : h("span", { class: "muted", text: tag ? splitName(tag)[0] : job.project })),
-      h("td", {}, h("span", { class: "muted", text: details })),
-      h("td", { class: "num when" }, running ? sinceOrDash(job.since, true)
-        : job.queued_at ? h("span", { class: "muted" }, since(job.queued_at), " waiting") : h("span", { class: "muted", text: "–" })),
-      h("td", { class: "c-limit" }, fraction !== null
-        ? h("span", { class: "limit" }, h("span", { class: "bar" }, h("i", {
-          dataset: { limitFrom: job.since, limitSpan: job.time_limit }, style: `width:${(fraction * 100).toFixed(0)}%` })),
-          h("span", { class: "muted", text: dur(job.time_limit) }))
-        : h("span", { class: "muted", text: job.time_limit ? dur(job.time_limit) : "–" })),
-      h("td", { class: "rowacts" }, snapshot.connected
-        ? h("button", { type: "button", class: `btn sm${isArmed ? " confirm" : ""}`, dataset: { cancel: job.key },
-          onclick: () => cancelJob(job.key) },
-        isArmed ? (running ? "Really stop?" : "Really cancel?") : running ? "Stop job" : "Cancel")
-        : null));
-  });
-  const error = !snapshot.connected
-    ? h("div", { class: "msg" }, icon("alert"), h("div", {}, h("b", { text: queuesGrouped() ? `${group.label}: mlq isn't responding.` : "mlq isn't responding." }),
-      " This is the last known state, and jobs can't be cancelled until it's back.",
-      h("span", { class: "src", text: (snapshot.error || "").replace(/\s+/g, " ") })))
-    : null;
-  if (!rows.length) return h("div", {}, error, h("p", { class: "muted", text: "No jobs running or waiting." }));
-  return h("div", {}, error, h("div", { class: "tw" }, h("table", { class: "t" },
-    h("thead", {}, h("tr", {}, ...["Status", "Job", "Board", "Details"].map((t) => h("th", { text: t })),
-      h("th", { class: "num", text: "Time" }), h("th", { class: "c-limit", text: "Time limit" }), h("th", { class: "rowacts" }))),
-    h("tbody", {}, ...rows))));
-}
-
-/** What the queue shows, without the timestamp the subscriber stamps on every poll. */
-const queueKey = (snapshot) => (snapshot ? { ...snapshot, updated_at: undefined } : null);
-const queuesKey = () => queues.map((group) => [group.machine, group.label, queueKey(group.snapshot)]);
-
-function queueSummary(snapshot) {
-  if (!snapshot) return "";
-  if (!snapshot.connected) return "mlq offline · last known state";
-  const limit = snapshot.effective_limit;
-  return `${snapshot.active_leases}${limit ? ` of ${limit}` : ""} running · ${snapshot.queued.length} waiting`;
 }
 
 /* ------------------------------------------------------------- pane surface */
@@ -1433,28 +1141,6 @@ function renderPanes() {
   if (link && (!board || !reachable(board))) showRemotePage(link, board);
   else if (board) showStatusPage(board);
   else showOverviewPage();
-}
-
-/**
- * Replace a container's content and put focus and scroll back where they were,
- * so a state update never yanks the keyboard or the page out from under you.
- */
-function rebuild(container, content) {
-  const focused = document.activeElement;
-  let focusSelector = null;
-  if (focused && container.contains?.(focused)) {
-    for (const attr of ["data-cancel", "data-act", "data-menu", "data-job", "data-board"]) {
-      const host = focused.closest?.(`[${attr}]`);
-      if (host) {
-        focusSelector = `[${attr}="${CSS.escape(host.getAttribute(attr))}"]`;
-        break;
-      }
-    }
-  }
-  const scroll = container.scrollTop;
-  container.replaceChildren(content);
-  container.scrollTop = scroll;
-  if (focusSelector) container.querySelector?.(focusSelector)?.focus();
 }
 
 /* status pages */
@@ -1706,7 +1392,7 @@ function overviewKey(board) {
 
 function showOverviewPage() {
   statusLog = null;
-  const key = JSON.stringify(["overview", state.boards.map(overviewKey), queuesKey(), [...armed.keys()],
+  const key = JSON.stringify(["overview", state.boards.map(overviewKey), queuesKey(), confirming, [...sending],
     state.remotes.map((link) => [link.name, link.label, link.state, link.enabled, link.error, link.hostname]),
     state.server.config_path, state.server.keep_warm]);
   if (viewKey === key) {
@@ -1814,9 +1500,8 @@ function overview() {
         h("th", { class: "num c-cpu", text: "CPU" }), h("th", { class: "num c-port", text: "Port" }), h("th", { class: "rowacts" }))),
       h("tbody", {}, ...rows))),
     ...queues.flatMap((group) => [
-      h("h3", { class: "sh" }, queuesGrouped() ? `Queue · ${group.label}` : "Queue",
-        h("span", { class: "note", text: queueSummary(group.snapshot) })),
-      queueTable(group),
+      queueHeading(group, queuesGrouped() ? `Queue · ${group.label}` : "Queue"),
+      jobList(group),
     ]),
     h("p", { class: "legend" },
       kbd("Ctrl K"), " search everything   ", kbd("/"), " filter   ", kbd("1"), "–", kbd("9"), " open a board   ",
@@ -1980,7 +1665,7 @@ function renderPalette() {
     dot: rowState(b), board: b.name, run: () => select(b.name) }));
   const jobs = q ? allJobs().filter((job) => hit(`${job.name} #${job.id} ${job.project}`)).map((job) => ({
     group: "Jobs", label: job.name,
-    aside: `${job.state === "running" ? "running" : "waiting"} · ${job.board ? splitName(job.board)[0] : job.project}${job.remote ? ` · ${remoteNamed(job.remote)?.label || job.remote}` : ""}`,
+    aside: `${isActive(job) ? "running" : job.state === LOST_CONTACT ? "lost contact" : waitText(job)} · ${job.board ? splitName(job.board)[0] : job.project}${job.remote ? ` · ${remoteNamed(job.remote)?.label || job.remote}` : ""}`,
     iconName: "queue", run: () => openJobBoard(job.key) })) : [];
   const cur = active && byName(active);
   const up = cur && isOn(cur);
@@ -2001,6 +1686,10 @@ function renderPalette() {
       label: `Reconnect to ${link.label}`, iconName: "refresh", aside: REMOTE_PROBLEM[link.error?.kind] || "", run: () => retryRemote(link.name) })),
     { label: "Go to overview", iconName: "home", aside: "g", run: showOverview },
     queues.length > 0 && { label: queueExpanded ? "Show compact queue" : "Show full queue", iconName: "queue", aside: "⇧ Q", run: () => toggleQueueExpanded() },
+    ...queues.filter((group) => canPause(group.snapshot)).map((group) => ({
+      label: `${group.snapshot.paused ? "Resume" : "Pause"} the queue${queuesGrouped() ? ` on ${group.label}` : ""}`,
+      iconName: group.snapshot.paused ? "play" : "pause", run: () => togglePaused(group.machine) })),
+    queues.length > 0 && { label: "Open the queue page", iconName: "external", run: () => window.open("/queue", "_blank", "noopener") },
     { label: "Add a board…", iconName: "plus", aside: "+", run: showAddBoard },
     { label: "Reload registry", iconName: "refresh", aside: "r", run: reloadRegistry },
     { label: "Show or hide the sidebar", iconName: "side", aside: "[", run: toggleRail },
@@ -2386,46 +2075,21 @@ function openWhenKnown(name) {
   else pendingSelect = name;
 }
 
-/** A machine's mlq snapshot with its jobs named the way this dashboard names boards. */
-function machineQueue(snapshot, remote) {
-  if (!remote) {
-    const own = (job) => ({ ...job, key: String(job.id), remote: null });
-    return { ...snapshot, running: snapshot.running.map(own), queued: snapshot.queued.map(own) };
-  }
-  const named = (board) => `${board}@${remote}`;
-  const theirs = (job) => ({
-    ...job, key: `${job.id}@${remote}`, remote,
-    board: job.board ? named(job.board) : job.board, boards: (job.boards || []).map(named),
-  });
-  return { ...snapshot, running: snapshot.running.map(theirs), queued: snapshot.queued.map(theirs) };
-}
-
-/** Merge this machine's state and each remote's into the one list the dashboard shows. */
+/** Merge this machine's boards and each remote's into the one list the dashboard shows. */
 function flatten(payload) {
   const remotes = payload.remotes || [];
   const boards = payload.boards.map((board) => ({ ...board, short: board.name, remote: null, machine: null }));
-  const groups = payload.queue ? [{ machine: "", label: localLabel(), snapshot: machineQueue(payload.queue, null), base: "" }] : [];
   for (const link of remotes) {
     for (const board of link.boards || []) {
       boards.push({ ...board, name: `${board.name}@${link.name}`, short: board.name, remote: link.name, machine: link.label });
     }
-    if (link.queue) {
-      const snapshot = machineQueue(link.queue, link.name);
-      // A link that is down cannot cancel anything: its queue reads as offline.
-      groups.push({
-        machine: link.name, label: link.label, base: apiBase(link.name),
-        snapshot: link.state === "connected" ? snapshot
-          : { ...snapshot, connected: false, error: `${link.label} is not connected.` },
-      });
-    }
   }
-  return { state: { ...payload, remotes, boards, queue: groups[0]?.snapshot ?? null }, groups };
+  return { ...payload, remotes, boards };
 }
 
 function absorb(payload) {
-  const merged = flatten(payload);
-  state = merged.state;
-  queues = merged.groups;
+  state = flatten(payload);
+  absorbQueues(payload);
   boardIndex = new Map(state.boards.map((board) => [board.name, board]));
   remoteIndex = new Map(state.remotes.map((link) => [link.name, link]));
   streamDown = false;
@@ -2652,6 +2316,10 @@ document.addEventListener("keydown", (event) => {
     else if (board.state === "stopped") startBoard(active);
   }
 });
+
+redrawJobs = schedule;
+boardOfJob = (job) => byName(job.board || (job.boards || [])[0] || "");
+openBoardOf = (job) => openJobBoard(job.key);
 
 fetch("/api/state")
   .then((response) => response.json())

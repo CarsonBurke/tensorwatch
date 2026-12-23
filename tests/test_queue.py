@@ -77,8 +77,8 @@ def test_parse_splits_live_jobs_and_matches_boards():
 
     assert snapshot.connected is True
     assert [job.id for job in snapshot.running] == [2759]
-    # Queued jobs are ordered by priority, then by id (the scheduler's order).
-    assert [job.id for job in snapshot.queued] == [2761, 2758]
+    # The job the scheduler drains for goes first, whatever its priority.
+    assert [job.id for job in snapshot.queued] == [2758, 2761]
     assert snapshot.active_leases == 1 and snapshot.effective_limit == 1
     assert snapshot.protected_job == 2758
 
@@ -87,13 +87,152 @@ def test_parse_splits_live_jobs_and_matches_boards():
     assert running.project == "xxscreeps"
     assert running.attempts == "1/1"
     assert running.time_limit == 2700.0
-    assert snapshot.queued[1].reason == "protected_drain"
-    assert snapshot.queued[0].board is None  # bitlearn has no board here
+    assert snapshot.queued[0].reason == "protected_drain"
+    assert snapshot.queued[0].wait == "next, when a slot frees"
+    assert snapshot.queued[1].board is None  # bitlearn has no board here
 
 
-def test_finished_jobs_are_dropped():
-    snapshot = queue.parse(STATUS_VIEW, {})
-    assert all(job.state in queue.LIVE_STATES for job in (*snapshot.running, *snapshot.queued))
+def test_only_the_last_finished_jobs_are_kept():
+    now = time.time() * 1000
+    view = {"jobs": [
+        {"id": 1, "name": "undated", "state": "succeeded"},
+        {"id": 2, "name": "old", "state": "failed", "finishedAt": now - 1000 * queue.RECENT_WINDOW - 1},
+        *({"id": 10 + n, "name": f"j{n}", "state": "succeeded", "finishedAt": now - 1000 * n}
+          for n in range(queue.RECENT + 2)),
+    ]}
+    snapshot = queue.parse(view, {})
+    assert not snapshot.running and not snapshot.queued
+    assert [job.id for job in snapshot.recent] == [10 + n for n in range(queue.RECENT)]
+
+
+def test_jobs_mlqd_lost_are_listed_apart():
+    view = {"jobs": [{"id": 1, "name": "lost", "state": "needs_attention"}]}
+    snapshot = queue.parse(view, {})
+    assert [job.id for job in snapshot.attention] == [1]
+    assert not snapshot.running and not snapshot.queued and not snapshot.recent
+
+
+def test_waiting_jobs_say_what_they_wait_for_in_the_order_they_will_run():
+    def job(id, eligibility, **extra):
+        return {"id": id, "name": f"job-{id}", "state": "queued", "eligibility": eligibility, **extra}
+
+    view = {"jobs": [
+        job(1, "held", state="held", priority=99),
+        job(2, "waiting_for_dependencies: jobs [3, 4]"),
+        job(3, "waiting_for_higher_priority: job 5 (pri 10)", readySequence=2),
+        job(4, "waiting_for_slot", readySequence=1),
+        job(5, "protected_drain", priority=10),
+        job(6, "behind_backfill_cutoff: job 77", priority=3),
+        job(7, "backfill_eligible: job 5"),
+        job(8, "a_new_code"),
+        job(9, "backfill_beside_higher_priority: job 5 (pri 10) (waiting_for_memory)", readySequence=8),
+        job(10, "waiting_for_vram", readySequence=9),
+    ]}
+    assert [(job.id, job.standing, job.wait) for job in queue.parse(view, {}).queued] == [
+        (5, "next", "next, when a slot frees"),
+        (4, "ready", "queued"),
+        (3, "ready", "queued"),
+        (9, "ready", "waiting for memory"),  # not its rank but the room is in its way
+        (10, "ready", "waiting for VRAM"),
+        (7, "ready", "may fit in before job-5"),
+        (8, "ready", "a new code"),
+        (6, "after", "after #77"),  # finished or unknown: only its number is left
+        (2, "after", "after job-3 and 1 more"),
+        (1, "held", "held"),
+    ]
+
+
+def test_the_job_held_a_slot_for_says_what_it_needs():
+    view = {"jobs": [{"id": 1, "name": "j", "state": "queued", "eligibility": "protected_drain: waiting_for_cpus"}]}
+    (job,) = queue.parse(view, {}).queued
+    assert (job.standing, job.wait) == ("next", "next, waiting for CPUs")
+
+
+def test_shutting_down_is_not_reported_as_mlq_being_offline(tmp_path, monkeypatch):
+    subscriber = queue.QueueSubscriber(tmp_path / "none.sock", dict)
+    monkeypatch.setattr(subscriber._meter, "run", lambda: None)
+    subscriber._absorb({"jobs": []})
+
+    def session():
+        subscriber.shutdown()
+        raise ConnectionError("mlqd closed the subscription")
+
+    monkeypatch.setattr(subscriber, "_session", session)
+    subscriber.run()
+    assert subscriber.snapshot().connected
+
+
+def test_a_cancel_meant_for_a_waiting_job_does_not_stop_a_run(tmp_path):
+    subscriber = queue.QueueSubscriber(tmp_path / "none.sock", dict)
+    subscriber._absorb({"jobs": [{"id": 1, "name": "train", "state": "running"},
+                                 {"id": 2, "name": "next", "state": "queued"}]})
+    with pytest.raises(queue.QueueError, match="train is running by now") as excinfo:
+        subscriber.check_unstarted(1, "queued")
+    assert excinfo.value.code == "invalid_state"
+    subscriber.check_unstarted(1, "running")
+    subscriber.check_unstarted(1, "starting")
+    subscriber.check_unstarted(2, "held")
+    subscriber.check_unstarted(3, "queued")
+
+
+@pytest.mark.parametrize("reason, outcome", [
+    (None, ""),
+    ("cancelled by request", ""),
+    ("command exited with code 137", "exit code 137"),
+    ("command terminated by signal 9", "signal 9"),
+    ("time limit of 5400000 ms exceeded", "hit its 1 h 30 min limit"),
+    ("time limit of 7200000 ms exceeded", "hit its 2 h limit"),
+    ("prerequisite jobs [1, 8, 9] did not satisfy required outcomes", "j and #8 did not succeed"),
+    ("cancelled because job 3 failed", "because job 3 failed"),
+])
+def test_a_finished_job_says_how_it_ended(reason, outcome):
+    view = {"jobs": [{"id": 1, "name": "j", "state": "failed", "stateReason": reason,
+                      "finishedAt": time.time() * 1000}]}
+    assert queue.parse(view, {}).recent[0].outcome == outcome
+
+
+TELEMETRY = {"jobs": [{"job": 2759, "cpuUsedMillis": 3500, "vramUsed": 2**30, "resident": 2**31}]}
+
+
+def test_usage_is_shown_but_is_not_a_change():
+    bare = queue.parse(STATUS_VIEW, {})
+    measured = queue.parse({**STATUS_VIEW, "telemetry": TELEMETRY}, {})
+    job = measured.running[0]
+    assert (job.cpu, job.vram, job.memory) == (350.0, 2**30, 2**31)
+    assert measured.signature == bare.signature
+
+
+def test_usage_is_measured_only_while_someone_watches(tmp_path, monkeypatch):
+    monkeypatch.setattr(queue, "USAGE_INTERVAL", 0.02)
+    asked: list[float] = []
+
+    def exchange(request, path, timeout):
+        assert json.loads(request[4:])["op"] == {"type": "status"}
+        asked.append(time.time())
+        # Older than the subscription: this view must not bring its jobs back.
+        view = {**STATUS_VIEW, "jobs": [], "telemetry": TELEMETRY}
+        return json.dumps({"reply": {"type": "status", **view}}).encode()
+
+    monkeypatch.setattr(queue, "_exchange", exchange)
+    watched: list[int] = []
+    changes: list[int] = []
+    subscriber = queue.QueueSubscriber(
+        tmp_path / "x.sock", lambda: {}, lambda: changes.append(1), None, lambda: bool(watched))
+    subscriber._absorb(STATUS_VIEW)
+    subscriber._meter.start()
+    try:
+        time.sleep(0.1)
+        assert not asked and len(changes) == 1
+        watched.append(1)
+        assert wait_until(lambda: subscriber.snapshot().running[0].cpu == 350.0)
+        assert len(changes) == 2
+        assert [job.id for job in subscriber.snapshot().running] == [2759]
+        assert wait_until(lambda: len(asked) > 3)
+        assert len(changes) == 2  # the same reading again is no news
+        subscriber.refresh()
+        assert subscriber.snapshot().running[0].cpu == 350.0
+    finally:
+        subscriber._stop.set()
 
 
 def test_signature_ignores_elapsed_time():
@@ -129,81 +268,77 @@ def test_cancel_request_is_the_documented_frame():
     assert body["request_id"]
 
 
-def test_job_view_surfaces_daemon_errors():
+def test_check_reply_surfaces_daemon_errors():
     with pytest.raises(queue.QueueError, match="not_found") as excinfo:
-        queue.job_view(
+        queue.check_reply(
             json.dumps({"request_id": "x", "error": {"code": "not_found",
-                                                     "message": "job 7 not found"}}).encode()
+                                                     "message": "job 7 not found"}}).encode(), "job"
         )
     assert excinfo.value.code == "not_found"
     with pytest.raises(queue.QueueError, match="unexpected reply"):
-        queue.job_view(json.dumps({"request_id": "x", "reply": {"type": "status"}}).encode())
+        queue.check_reply(json.dumps({"request_id": "x", "reply": {"type": "status"}}).encode(), "job")
+    with pytest.raises(queue.QueueError, match="unreadable"):
+        queue.check_reply(b"nope", "job")
 
 
-def test_cancel_without_a_daemon(tmp_path):
-    with pytest.raises(queue.QueueError, match="not found"):
-        queue.cancel(7, tmp_path / "absent.sock")
-    with pytest.raises(queue.QueueError, match="invalid job id"):
-        queue.cancel(0, tmp_path / "absent.sock")
+def test_actions_are_checked_before_anything_is_sent(tmp_path):
+    absent = tmp_path / "absent.sock"
+    with pytest.raises(queue.QueueError, match="^mlq is not running$"):  # nor the path, which visitors may read
+        queue.act("cancel", 7, absent)
+    for action, job in (("cancel", 0), ("retry", None), ("pause", 7), ("shutdown", None)):
+        with pytest.raises(queue.QueueError) as excinfo:
+            queue.act(action, job, absent)
+        assert excinfo.value.code == "invalid_argument", action
 
 
-def test_cancel_sends_a_mutation_and_returns_the_job(tmp_path):
+@pytest.fixture
+def one_reply(tmp_path):
+    """An mlqd that answers one request: (path, reply) -> the request it got."""
     path = tmp_path / "mlqd.sock"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(path))
     listener.listen(1)
-    requests: list[dict] = []
+    seen: list[dict] = []
+    replies: list[dict] = []
 
     def serve() -> None:
-        conn, _ = listener.accept()
+        try:
+            conn, _ = listener.accept()
+        except OSError:
+            return
         with conn:
-            header = conn.recv(4)
-            (length,) = struct.unpack(">I", header)
-            requests.append(json.loads(conn.recv(length)))
-            conn.sendall(frame({
-                "request_id": "x",
-                "reply": {"type": "job", "job": {"id": 7, "name": "run", "state": "cancelled"}},
-            }))
+            (length,) = struct.unpack(">I", conn.recv(4))
+            seen.append(json.loads(conn.recv(length)))
+            conn.sendall(frame({"request_id": "x", **replies[0]}))
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
-    try:
-        job = queue.cancel(7, path)
-    finally:
-        listener.close()
-        thread.join(timeout=2)
-
-    assert job["id"] == 7 and job["state"] == "cancelled"
-    assert requests[0]["op"] == {"type": "cancel", "job": 7, "force": False}
-    assert requests[0]["idempotency_key"]
+    yield path, replies, seen
+    listener.close()
+    thread.join(timeout=2)
 
 
-def test_cancel_surfaces_a_daemon_error(tmp_path):
-    path = tmp_path / "mlqd.sock"
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    listener.bind(str(path))
-    listener.listen(1)
+@pytest.mark.parametrize("action, job, reply, op", [
+    ("cancel", 7, {"type": "job", "id": 7}, {"type": "cancel", "job": 7, "force": False}),
+    ("release", 7, {"type": "job", "id": 7}, {"type": "release", "job": 7}),
+    ("retry", 7, {"type": "job", "id": 7}, {"type": "retry", "job": 7}),
+    ("pause", None, {"type": "paused", "paused": True}, {"type": "pause"}),
+    ("unpause", None, {"type": "paused", "paused": False}, {"type": "unpause"}),
+])
+def test_actions_send_the_documented_mutation(one_reply, action, job, reply, op):
+    path, replies, seen = one_reply
+    replies.append({"reply": reply})
+    queue.act(action, job, path)
+    assert seen[0]["op"] == op
+    assert seen[0]["idempotency_key"]  # mlqd refuses a mutation without one
 
-    def serve() -> None:
-        conn, _ = listener.accept()
-        with conn:
-            header = conn.recv(4)
-            (length,) = struct.unpack(">I", header)
-            conn.recv(length)
-            conn.sendall(frame({
-                "request_id": "x",
-                "error": {"code": "not_found", "message": "job 9 not found"},
-            }))
 
-    thread = threading.Thread(target=serve, daemon=True)
-    thread.start()
-    try:
-        with pytest.raises(queue.QueueError, match="not_found") as excinfo:
-            queue.cancel(9, path)
-        assert excinfo.value.code == "not_found"
-    finally:
-        listener.close()
-        thread.join(timeout=2)
+def test_actions_surface_a_daemon_error(one_reply):
+    path, replies, _ = one_reply
+    replies.append({"error": {"code": "invalid_state", "message": "job 7 is succeeded"}})
+    with pytest.raises(queue.QueueError, match="job 7 is succeeded") as excinfo:
+        queue.act("retry", 7, path)
+    assert excinfo.value.code == "invalid_state"
 
 
 def test_status_view_surfaces_daemon_errors():
@@ -354,7 +489,7 @@ def test_read_frame_distinguishes_idle_close_and_data():
 def test_one_shot_reads_the_first_frame(fake_mlqd):
     snapshot = queue.one_shot(fake_mlqd["path"])
     assert snapshot.connected is True
-    assert [job.id for job in snapshot.queued] == [2761, 2758]
+    assert [job.id for job in snapshot.queued] == [2758, 2761]
 
 
 DIRS = {
@@ -469,6 +604,7 @@ def test_backoff_resets_after_a_healthy_session(monkeypatch):
         subscriber._stop.set()
 
     monkeypatch.setattr(subscriber, "_session", fake_session)
+    monkeypatch.setattr(subscriber._meter, "run", lambda: None)  # it waits on _stop too
     monkeypatch.setattr(subscriber._stop, "wait", lambda delay: delays.append(delay) or False)
     subscriber.run()
     # STABLE_SESSION=0 means every failure counts as healthy: always the first rung.

@@ -5,13 +5,16 @@ import socket
 import time
 import http.client
 import urllib.error
+import urllib.parse
 import urllib.request
+from dataclasses import replace
 
 import pytest
 
 from conftest import wait_until
 from tensorwatch import cli, httpd
-from tensorwatch.config import BoardSpec, Config, ServerSpec, load
+from tensorwatch.config import BoardSpec, Config, ServerSpec, ShareSpec, load
+from tensorwatch.queue import QueueError, QueueJob, QueueSnapshot
 from tensorwatch.supervisor import Supervisor
 
 
@@ -62,6 +65,9 @@ def test_serves_dashboard_and_assets(stack):
     assert b'id="add-board"' in body
     assert b'id="add-board-dialog"' in body
     assert headers["Content-Type"].startswith("text/html")
+
+    status, headers, _ = fetch(f"{base}/static/queue.webmanifest")
+    assert status == 200 and headers["Content-Type"].startswith("application/manifest+json")
 
     status, headers, body = fetch(f"{base}/static/app.js")
     assert status == 200 and b"keep_warm" in body
@@ -235,58 +241,194 @@ def test_queue_cancel_unavailable_without_a_hook(stack):
     assert excinfo.value.code == 501
 
 
-def test_queue_cancel_rejects_a_bad_id(stack):
+def test_unknown_queue_actions_are_not_found(stack):
     base, _, _ = stack
-    for url in (f"{base}/api/queue/nope/cancel", f"{base}/api/queue/0/cancel"):
+    for path in ("nope/cancel", "0/cancel", "-1/cancel", "7/explode", "7/pause", "cancel", "7", "",
+                 "7/cancel/x", "\u0667/cancel"):
         with pytest.raises(urllib.error.HTTPError) as excinfo:
-            fetch(url, method="POST")
-        assert excinfo.value.code == 400
+            fetch(f"{base}/api/queue/{urllib.parse.quote(path)}", method="POST")
+        assert excinfo.value.code == 404, path
 
 
-def test_queue_cancel_drives_the_hook(home, tmp_path, fake_tb, free_port):
-    from tensorwatch.queue import QueueError
+SHARE = ShareSpec(url="https://box.example.ts.net", users=("me@example.com",))
+#: What `tailscale serve` puts on a request it forwards.
+VIA_TAILNET = {
+    "Host": "box.example.ts.net",
+    "Tailscale-User-Login": "me@example.com",
+    "X-Forwarded-For": "100.64.0.2",
+    "X-Forwarded-Host": "box.example.ts.net",
+    "X-Forwarded-Proto": "https",
+}
 
-    logdir = tmp_path / "runs"
-    logdir.mkdir()
-    board = BoardSpec(
-        name="fake",
-        port=free_port(),
-        logdir=logdir,
-        command=tuple(fake_tb),
-        autostart="manual",
-    )
-    cfg = Config(
-        server=ServerSpec(port=0, poll_interval=0.1, start_stagger=0.0),
-        boards=(board,),
-        path=tmp_path / "config.toml",
-    )
-    supervisor = Supervisor(cfg)
+
+@pytest.fixture
+def shared(home, tmp_path):
+    """A manager with a queue, shared on the tailnet: (base, supervisor, queue calls)."""
+    supervisor = Supervisor(Config(
+        server=ServerSpec(port=0, poll_interval=0.1), path=tmp_path / "config.toml", share=SHARE,
+        boards=(BoardSpec(name="secret-board", port=1, logdir=tmp_path, autostart="manual"),),
+    ))
+    supervisor.set_queue_source(lambda: QueueSnapshot(
+        connected=False, error="mlqd socket not found at /home/me/mlqd.sock", running=(
+            QueueJob(id=7, name="train", state="running", priority=0, reason="", cwd="/home/me/secret",
+                     project="project", boards=("secret-board",), board="secret-board", since=1.0, queued_at=1.0,
+                     time_limit=None, attempts=""),)))
+    supervisor.set_remote_source(lambda: [{
+        "name": "gpu", "label": "GPU box", "state": "error", "enabled": True, "ssh": "me@10.0.0.5",
+        "error": {"kind": "auth", "message": "me@10.0.0.5: Permission denied"},
+        "queue": {"connected": True, "running": [{"id": 1, "name": "old", "boards": ["secret-board"]}]},
+    }])
     supervisor.start()
-    cancelled: list[int] = []
+    calls: list[tuple[str, int | None, str | None]] = []
 
-    def on_cancel(job: int):
-        cancelled.append(job)
+    def on_queue(action: str, job: int | None, seen: str | None) -> None:
+        calls.append((action, job, seen))
         if job == 99:
             raise QueueError("not_found: job 99 not found", "not_found")
-        return {"id": job, "state": "cancelled"}
 
-    server = httpd.serve(supervisor, "127.0.0.1", 0, None, on_cancel)
-    base = f"http://127.0.0.1:{server.server_address[1]}"
+    server = httpd.serve(supervisor, "127.0.0.1", 0, None, on_queue)
     try:
-        _, _, body = fetch(f"{base}/api/queue/7/cancel", method="POST")
-        assert json.loads(body) == {"ok": True, "job": 7, "action": "cancel"}
-        assert cancelled == [7]
-
-        with pytest.raises(urllib.error.HTTPError) as excinfo:
-            fetch(f"{base}/api/queue/99/cancel", method="POST")
-        assert excinfo.value.code == 404
-        assert json.loads(excinfo.value.read())["error"] == "not_found: job 99 not found"
-        assert cancelled == [7, 99]
+        yield f"http://127.0.0.1:{server.server_address[1]}", supervisor, calls
     finally:
         server.shutdown()
         server.server_close()
         supervisor.shutdown()
 
+
+def refused(url: str, **kwargs) -> int:
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        fetch(url, **kwargs)
+    return excinfo.value.code
+
+
+@pytest.mark.parametrize("headers", [{}, VIA_TAILNET], ids=["here", "tailnet"])
+def test_queue_actions_drive_the_hook(shared, headers):
+    base, _, calls = shared
+    for path, call in (("7/cancel", ("cancel", 7)), ("7/release", ("release", 7)),
+                       ("7/retry", ("retry", 7)), ("pause", ("pause", None)),
+                       ("unpause", ("unpause", None))):
+        _, _, body = fetch(f"{base}/api/queue/{path}", method="POST", headers=headers)
+        assert json.loads(body) == {"ok": True, "job": call[1], "action": call[0]}
+        assert calls.pop() == (*call, None) and not calls
+    fetch(f"{base}/api/queue/7/cancel", method="POST", headers=headers, data=b'{"state": "queued"}')
+    assert calls.pop() == ("cancel", 7, "queued")
+    for body in (b"[]", b"{", b'{"state": 1}'):
+        assert refused(f"{base}/api/queue/7/cancel", method="POST", headers=headers, data=body) == 400
+    assert not calls
+
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        fetch(f"{base}/api/queue/99/cancel", method="POST", headers=headers)
+    assert excinfo.value.code == 404
+    assert json.loads(excinfo.value.read())["error"] == "not_found: job 99 not found"
+
+
+def test_the_queue_page_says_nothing_about_boards(shared):
+    base, _, _ = shared
+    for headers in ({}, VIA_TAILNET):
+        _, response, body = fetch(f"{base}/api/queue", headers=headers)
+        assert response["Cache-Control"] == "no-store"
+        for private in (b"secret", b"/home/me", b"config", b"10.0.0.5"):
+            assert private not in body
+        view = json.loads(body)
+        assert set(view) == {"api", "queue", "remotes", "server", "now"}
+        assert view["queue"]["running"][0]["name"] == "train"
+        (link,) = view["remotes"]
+        assert link["error"] == {"kind": "auth"} and link["queue"]["running"] == [{"id": 1, "name": "old"}]
+        assert "paused" not in link["queue"]  # which tells the page what that remote can't do
+
+
+def test_a_stream_ends_when_its_reader_is_taken_off_the_list(shared):
+    base, supervisor, _ = shared
+    request = urllib.request.Request(f"{base}/api/queue/events", headers=VIA_TAILNET)
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert response.readline().startswith(b"data:")
+        supervisor.reload(replace(supervisor.config, share=replace(SHARE, users=("other@example.com",))))
+        deadline = time.monotonic() + 5
+        while supervisor.config.share.users != ("other@example.com",) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        supervisor.set_queue_source(lambda: QueueSnapshot(connected=True, paused=True))
+        supervisor.publish()
+        assert response.read().strip() == b""
+
+
+def test_the_shared_address_serves_only_the_queue(shared):
+    base, _, calls = shared
+    _, _, page = fetch(f"{base}/", headers=VIA_TAILNET)
+    assert page == fetch(f"{base}/queue")[2] and b"<title>" in page
+    assert fetch(f"{base}/static/style.css", headers=VIA_TAILNET)[0] == 200
+    for path in ("/api/state", "/api/events", "/api/paths?prefix=/", "/api/suggestions", "/healthz",
+                 "/api/boards/secret-board/logs", "/boards/secret-board", "/static/../httpd.py",
+                 "/api/remotes/x/api/state"):
+        assert refused(f"{base}{path}", headers=VIA_TAILNET) == 404, path
+    for path in ("/api/reload", "/api/boards", "/api/boards/secret-board/start",
+                 "/api/remotes/x/retry", "/api/remotes/x/api/boards",
+                 "/api/remotes/x/api/queue/7/explode"):
+        assert refused(f"{base}{path}", method="POST", headers=VIA_TAILNET) == 404, path
+    assert refused(f"{base}/api/boards/secret-board", method="DELETE", headers=VIA_TAILNET) == 404
+    assert not calls
+
+
+@pytest.mark.parametrize("change", [
+    {"Tailscale-User-Login": "someone@example.com"},
+    {"Tailscale-User-Login": ""},
+    {"Tailscale-User-Login": None},  # a tagged machine, or no proxy at all
+    {"Origin": "https://evil.example"},
+    {"Origin": "http://box.example.ts.net"},
+    {"Origin": "null"},
+    {"Sec-Fetch-Site": "cross-site"},
+    {"Host": "other.example.ts.net"},
+    {"Host": "box.example.ts.net:8443"},
+])
+def test_the_shared_address_refuses(shared, change):
+    base, _, calls = shared
+    headers = {key: value for key, value in {**VIA_TAILNET, **change}.items() if value is not None}
+    assert refused(f"{base}/api/queue/7/cancel", method="POST", headers=headers) == 403
+    assert not calls
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]", "secret-board.localhost"])
+def test_a_proxied_request_cannot_name_its_way_into_the_dashboard(shared, host):
+    """`tailscale serve` passes on any Host: `curl -H 'Host: localhost'` from the tailnet."""
+    base, _, _ = shared
+    port = base.rpartition(":")[2]
+    for name in (host, f"{host}:{port}"):
+        headers = {**VIA_TAILNET, "Host": name}
+        assert refused(f"{base}/api/state", headers=headers) == 403
+        assert refused(f"{base}/", headers=headers) == 403
+        # A tagged machine has no login; the other headers still give it away.
+        del headers["Tailscale-User-Login"]
+        assert refused(f"{base}/api/state", headers=headers) == 403
+
+
+def test_two_logins_are_refused(shared):
+    base, _, _ = shared
+    connection = http.client.HTTPConnection(base.removeprefix("http://"), timeout=5)
+    connection.putrequest("GET", "/api/queue", skip_host=True)
+    connection.putheader("Host", "box.example.ts.net")
+    for login in ("me@example.com", "someone@example.com"):
+        connection.putheader("Tailscale-User-Login", login)
+    connection.endheaders()
+    assert connection.getresponse().status == 403
+    connection.close()
+
+
+def test_the_queue_page_does_not_ask_for_boards(shared):
+    base, supervisor, _ = shared
+    asked: list[bool] = []
+    touch = supervisor.touch
+    supervisor.touch = lambda peer=False, boards=True: (asked.append(boards), touch(peer, boards))
+    for path in ("/queue", "/api/queue", "/static/style.css"):
+        fetch(f"{base}{path}")
+    fetch(f"{base}/", headers=VIA_TAILNET)
+    fetch(f"{base}/api/queue/7/cancel", method="POST")
+    assert refused(f"{base}/api/remotes/x/api/queue/7/cancel", method="POST") == 404
+    assert refused(f"{base}/api/remotes/x/api/queue/7/cancel", method="POST", headers=VIA_TAILNET) == 404
+    assert asked == [False] * 7
+    fetch(f"{base}/api/state", headers={httpd.PEER_HEADER: httpd.PEER_QUEUE})
+    assert asked.pop() is False
+    fetch(f"{base}/api/state", headers={httpd.PEER_HEADER: "1"})
+    fetch(f"{base}/")
+    assert asked[-2:] == [True, True]
 
 
 def test_cross_origin_requests_are_refused(stack):

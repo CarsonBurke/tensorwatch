@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from tensorwatch import config
+from tensorwatch.config import ConfigError, parse
 
 
 def test_parses_boards_and_applies_defaults(tmp_path):
@@ -189,3 +190,32 @@ def test_non_loopback_binds_need_explicit_opt_in():
     # The link still points at loopback so it is clickable from this machine.
     assert allowed.boards[0].url == "http://127.0.0.1:6100/"
     assert config.parse('[[board]]\nname = "a"\nlogdir = "/tmp"\nport = 6100\n').boards[0].exposed is False
+
+def share(url: str, users: str = '["me@example.com"]'):
+    return parse(f"[share]\nurl = {url!r}\nusers = {users}\n").share
+
+
+def test_share_names_the_page_and_its_users():
+    assert parse("").share is None
+    spec = share("https://Box.Example.ts.net/")
+    assert spec.url == "https://box.example.ts.net" and spec.users == ("me@example.com",)
+    assert spec.address == ("box.example.ts.net", 443)
+    assert share("https://box.example.ts.net:443").url == "https://box.example.ts.net"
+    assert share("https://box.example.ts.net:8443").address == ("box.example.ts.net", 8443)
+    assert share("http://box.example.ts.net").address == ("box.example.ts.net", 80)
+
+
+@pytest.mark.parametrize("url", [
+    "", "box.example.ts.net", "ftp://box.example.ts.net", "https://localhost", "https://127.0.0.1",
+    "https://[::1]", "https://board.localhost", "https://box", "https://box.example.ts.net/queue",
+    "https://me@box.example.ts.net", "https://box.example.ts.net:x", "https://box.example.ts.net:0",
+])
+def test_share_rejects_addresses_that_are_not_the_tailnets(url):
+    with pytest.raises(ConfigError, match="share.url"):
+        share(url)
+
+
+def test_share_needs_someone_to_share_with():
+    for users in ("[]", '[" "]'):
+        with pytest.raises(ConfigError, match="share.users"):
+            share("https://box.example.ts.net", users)

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#222429" />
+    <title>Queue · TensorWatch</title>
+    <link rel="manifest" href="/static/queue.webmanifest" />
+    <link rel="icon" href="/static/icon-32.png" type="image/png" sizes="32x32" />
+    <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/static/icon-256.png" />
+    <link rel="stylesheet" href="/static/style.css" />
+    <script>
+      try {
+        const theme = localStorage.getItem("tensorwatch.theme");
+        if (theme) document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
+  </head>
+  <body class="queue-page">
+    <main class="qp">
+      <header>
+        <img src="/static/icon.svg" alt="" width="24" height="24" />
+        <h1>Queue</h1>
+      </header>
+      <div id="connection" role="status"></div>
+      <div id="queues"><p class="muted">Connecting…</p></div>
+    </main>
+    <div id="toasts" role="status" aria-live="polite"></div>
+    <script src="/static/ui.js"></script>
+    <script src="/static/jobs.js"></script>
+    <script src="/static/queue.js"></script>
+  </body>
+</html>

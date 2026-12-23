@@ -5,6 +5,10 @@ What a request is for depends on its Host header. The loopback names
 board's own name (``cleanrl.localhost``, or ``cleanrl.nvidia-desktop.localhost``
 for a remote one) reaches that board, relayed by :mod:`tensorwatch.proxy`. The
 two never mix: a board's page, whatever it contains, cannot call the API.
+
+The third kind of name is the one ``tensorwatch share`` publishes on the
+tailnet. It reaches the queue page and the queue's controls, for the Tailscale
+users the registry lists, and nothing else here.
 """
 
 from __future__ import annotations
@@ -22,8 +26,8 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import proxy
-from .config import AUTOSTART_MODES, BoardSpec
-from .queue import QueueError
+from .config import AUTOSTART_MODES, BoardSpec, ShareSpec
+from .queue import JOB_ACTIONS, QUEUE_ACTIONS, QueueError
 from .supervisor import Supervisor
 
 WEB_ROOT = Path(__file__).parent / "web"
@@ -33,6 +37,8 @@ SSE_HEARTBEAT = 20.0
 #: another TensorWatch that shows this one's boards, or from the CLI (see
 #: ``Supervisor.touch``). Only windows make a manager connect to its remotes.
 PEER_HEADER = "X-TensorWatch-Peer"
+#: Its value from a TensorWatch where only the queue is looked at, no boards.
+PEER_QUEUE = "queue"
 #: The control API is unauthenticated, so the dashboard must not be framable:
 #: otherwise a page elsewhere can overlay it and harvest clicks on start/stop,
 #: which arrive with a legitimate same-origin Origin.
@@ -42,6 +48,12 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
 }
+
+#: Who ``tailscale serve`` says is asking; it drops any the client sent.
+SHARE_USER_HEADER = "Tailscale-User-Login"
+#: Requests the queue page makes. They keep the manager up like any window, but
+#: ask for no boards (see ``Supervisor.touch``).
+QUEUE_PATHS = ("/queue", "/api/queue", "/static", "/healthz")
 
 #: Dashboard requests carry small JSON; anything bigger is refused unread.
 API_BODY_LIMIT = 1024 * 1024
@@ -72,7 +84,7 @@ class ControlServer(ThreadingHTTPServer):
         address: tuple[str, int],
         supervisor: Supervisor,
         on_reload: Callable[[], None] | None = None,
-        on_cancel: Callable[[int], Any] | None = None,
+        on_queue: Callable[[str, int | None, str | None], Any] | None = None,
         on_add: Callable[..., Any] | None = None,
         on_autostart: Callable[[str, str], Any] | None = None,
         on_remove: Callable[[str], Any] | None = None,
@@ -88,7 +100,7 @@ class ControlServer(ThreadingHTTPServer):
         self._upstreams: dict[tuple[str, int], proxy.Upstream] = {}
         self._upstreams_lock = threading.Lock()
         self.on_reload = on_reload
-        self.on_cancel = on_cancel
+        self.on_queue = on_queue
         self.on_add = on_add
         self.on_autostart = on_autostart
         self.on_remove = on_remove
@@ -208,8 +220,18 @@ class ControlHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin and not proxy.same_origin(origin, self.headers.get("Host") or ""):
             return False
-        self.supervisor.touch(peer=self._peer)
+        self._touch()
         return True
+
+    def _touch(self) -> None:
+        path = urlparse(self.path).path
+        if path.startswith("/api/remotes/"):
+            path = "/" + "/".join(path.split("/")[4:])  # what the remote is asked
+        queue_only = self.route is proxy.SHARED or any(
+            path == root or path.startswith(root + "/") for root in QUEUE_PATHS
+        )
+        queue_only = queue_only or self.headers.get(PEER_HEADER) == PEER_QUEUE
+        self.supervisor.touch(peer=self._peer, boards=not queue_only)
 
     @property
     def _peer(self) -> bool:
@@ -220,10 +242,25 @@ class ControlHandler(BaseHTTPRequestHandler):
     def parse_request(self) -> bool:
         ok = super().parse_request()
         if ok:
-            self.route = proxy.classify(self.headers.get("Host"))
+            self.route = self._route()
         return ok
 
+    def _route(self) -> proxy.Route | None:
+        raw_host = self.headers.get("Host")
+        share = self.supervisor.config.share
+        if share is not None and (parts := proxy.split_host(raw_host)) is not None:
+            host, port = share.address
+            if parts[0] == host and (parts[1] or port) == port:
+                return proxy.SHARED
+        # Whoever is behind a proxy picked the Host it passed on, so a loopback
+        # name there must not open the dashboard or a board.
+        if proxy.forwarded(self.headers.keys()):
+            return None
+        return proxy.classify(raw_host)
+
     def _dispatch(self) -> None:
+        if self.route is not None and self.route.shared:
+            return self._shared()
         if self.route is not None and not self.route.dashboard:
             return self._board()
         if self.command in ("GET", "HEAD"):
@@ -261,6 +298,8 @@ class ControlHandler(BaseHTTPRequestHandler):
 
         if path == "/":
             return self._static("index.html")
+        if self._queue_page(path):
+            return
         if path.startswith("/boards/") and path.count("/") == 2:
             # A board in its own window. The page lives on this origin so that
             # it holds a dashboard stream: the manager must not exit under it.
@@ -300,6 +339,93 @@ class ControlHandler(BaseHTTPRequestHandler):
                 {"Cache-Control": "no-store"},
             )
         return self._error(HTTPStatus.NOT_FOUND, "not found")
+
+    def _queue_page(self, path: str) -> bool:
+        """Answer a GET the queue page makes; False if ``path`` is not one."""
+        if path == "/queue":
+            self._static("queue.html")
+        elif path == "/api/queue":
+            self._json(self.supervisor.state_json(queue_only=True))
+        elif path == "/api/queue/events":
+            self._events(queue_only=True)
+        else:
+            return False
+        return True
+
+    def _shared(self) -> None:
+        """The queue page for the tailnet: an allowlist, not the dashboard minus parts."""
+        share = self.supervisor.config.share
+        raw = proxy.read_body(self, API_BODY_LIMIT) if self._shared_allowed(share) else None
+        if raw is None:
+            return
+        self._touch()
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        parts = path.strip("/").split("/")
+        if self.command in ("GET", "HEAD"):
+            if path == "/":
+                return self._static("queue.html")
+            if path.startswith("/static/"):
+                return self._static(path[len("/static/") :])
+            if self._queue_page(path):
+                return
+        elif self.command == "POST":
+            if parts[:2] == ["api", "queue"]:
+                return self._queue_action(parts[2:], raw)
+            if parts[:2] == ["api", "remotes"] and parts[3:5] == ["api", "queue"]:
+                if _queue_action(parts[5:]) is not None:
+                    return self._remote_api(parts, raw)
+        return self._error(HTTPStatus.NOT_FOUND, "not found")
+
+    def _shared_allowed(self, share: ShareSpec | None) -> bool:
+        """Whether a request on the shared address may proceed; answers it if not."""
+        problem = None
+        if share is None or not self._shared_user(share):
+            problem = "this Tailscale user may not see the queue; add them with `tensorwatch share --user`"
+        elif self.path.startswith("/api/") and self.headers.get(
+            "Sec-Fetch-Site", "same-origin"
+        ) not in ("same-origin", "none"):
+            problem = "cross-origin request refused"
+        elif self.headers.get("Origin", share.url) != share.url:
+            problem = "cross-origin request refused"
+        if problem is None:
+            return True
+        self.close_connection = True
+        self._error(HTTPStatus.FORBIDDEN, problem)
+        return False
+
+    def _shared_user(self, share: ShareSpec) -> bool:
+        logins = self.headers.get_all(SHARE_USER_HEADER) or []
+        return len(logins) == 1 and logins[0].strip() in share.users
+
+    def _still_shared(self) -> bool:
+        """Whether a stream opened on the shared address may go on: the page can
+        be taken down, or its reader taken off the list, while it is open."""
+        share = self.supervisor.config.share
+        return share is not None and self._route() is proxy.SHARED and self._shared_user(share)
+
+    def _queue_action(self, parts: list[str], raw: bytes = b"") -> None:
+        """``pause``, ``unpause``, or ``<job>/<cancel|release|retry>``.
+
+        The body can say which ``state`` the asker saw the job in.
+        """
+        request = _queue_action(parts)
+        if request is None:
+            return self._error(HTTPStatus.NOT_FOUND, "no such queue action")
+        action, job = request
+        hook = self.server.on_queue  # type: ignore[attr-defined]
+        if hook is None:
+            return self._error(HTTPStatus.NOT_IMPLEMENTED, "queue control unavailable")
+        try:
+            seen = json.loads(raw).get("state") if raw else None
+        except (ValueError, AttributeError):
+            return self._error(HTTPStatus.BAD_REQUEST, "expected a JSON object")
+        if not isinstance(seen, str | None):
+            return self._error(HTTPStatus.BAD_REQUEST, "state must be a string")
+        try:
+            hook(action, job, seen)
+        except QueueError as exc:
+            return self._queue_error(exc)
+        return self._json({"ok": True, "job": job, "action": action})
 
     def _lookup(self, hook_name: str, key: str, *args: str) -> None:
         """Answer a read-only question about the filesystem through a hook."""
@@ -354,23 +480,8 @@ class ControlHandler(BaseHTTPRequestHandler):
         if parts == ["api", "boards"]:
             return self._add_board(raw)
 
-        if len(parts) == 4 and parts[:2] == ["api", "queue"] and parts[3] == "cancel":
-            try:
-                job = int(parts[2])
-            except ValueError:
-                return self._error(HTTPStatus.BAD_REQUEST, "job must be an integer")
-            if job < 1:
-                return self._error(HTTPStatus.BAD_REQUEST, "job must be a positive integer")
-            cancel_hook = self.server.on_cancel  # type: ignore[attr-defined]
-            if cancel_hook is None:
-                return self._error(HTTPStatus.NOT_IMPLEMENTED, "queue cancel unavailable")
-            try:
-                cancel_hook(job)
-            except QueueError as exc:
-                return self._queue_error(exc)
-            except Exception as exc:
-                return self._error(HTTPStatus.BAD_GATEWAY, str(exc))
-            return self._json({"ok": True, "job": job, "action": "cancel"})
+        if parts[:2] == ["api", "queue"]:
+            return self._queue_action(parts[2:], raw)
 
         if len(parts) == 4 and parts[:2] == ["api", "boards"]:
             name, action = unquote(parts[2]), parts[3]
@@ -478,6 +589,7 @@ class ControlHandler(BaseHTTPRequestHandler):
             spec = self.supervisor.config.by_label.get(route.label)
             if spec is None:
                 return self._board_error(HTTPStatus.NOT_FOUND, f"No board is registered as {raw_host}.")
+            self.supervisor.want_boards()
             upstream: proxy.Upstream | None = self.server.board_upstream(spec)  # type: ignore[attr-defined]
             # The peer marker is for this manager; the board never sees it.
             headers = proxy.forward_headers(self.headers.items(), drop=frozenset({PEER_HEADER.lower()}))
@@ -527,20 +639,26 @@ class ControlHandler(BaseHTTPRequestHandler):
         # stream reaches the dashboard merged into this manager's own.
         if parts[3:4] != ["api"] or parts[4:5] == ["events"] or len(parts) < 5:
             return self._error(HTTPStatus.NOT_FOUND, "not found")
+        # ssh's own words name hosts and users, which the shared page keeps quiet.
+        shared = self.route is proxy.SHARED
         upstream = link.upstream
         if upstream is None:
-            return self._error(HTTPStatus.SERVICE_UNAVAILABLE, link.unavailable())
+            return self._error(HTTPStatus.SERVICE_UNAVAILABLE,
+                               f"{link.spec.title} is not connected." if shared else link.unavailable())
         query = urlparse(self.path).query
         path = "/" + "/".join(parts[3:]) + (f"?{query}" if query else "")
         headers = proxy.forward_headers(
             self.headers.items(),
-            drop=proxy.BROWSER_CONTEXT | {"cookie"},
+            # What the proxy in front of a shared page added is about that
+            # hop, and the remote refuses proxied requests.
+            drop=proxy.BROWSER_CONTEXT | {"cookie"} | proxy.forwarded(self.headers.keys()),
             set_={"Host": "localhost", PEER_HEADER: "1"},
         )
         try:
             proxy.relay(self, upstream, path=path, headers=headers, body=body)
         except proxy.UpstreamError as exc:
-            return self._error(HTTPStatus.BAD_GATEWAY, f"{link.spec.title} did not answer ({exc})")
+            return self._error(HTTPStatus.BAD_GATEWAY,
+                               f"{link.spec.title} did not answer" + ("" if shared else f" ({exc})"))
 
     # -------------------------------------------------------------------- static
 
@@ -567,8 +685,8 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     # ----------------------------------------------------------------------- sse
 
-    def _events(self) -> None:
-        channel = self.supervisor.subscribe(peer=self._peer)
+    def _events(self, queue_only: bool = False) -> None:
+        channel = self.supervisor.subscribe(peer=self._peer, queue_only=queue_only)
         try:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream")
@@ -587,6 +705,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                     frame = f"data: {payload}\n\n"
                 except queue.Empty:
                     frame = ": keepalive\n\n"
+                if self.route is proxy.SHARED and not self._still_shared():
+                    break
                 self.wfile.write(frame.encode())
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
@@ -597,12 +717,22 @@ class ControlHandler(BaseHTTPRequestHandler):
             self.supervisor.unsubscribe(channel)
 
 
+def _queue_action(parts: list[str]) -> tuple[str, int | None] | None:
+    """What ``/api/queue/...`` asks for, or None when it names no such action."""
+    match parts:
+        case [action] if action in QUEUE_ACTIONS:
+            return action, None
+        case [job, action] if action in JOB_ACTIONS and job.isascii() and job.isdigit():
+            return (action, int(job)) if 0 < len(job) < 19 and int(job) else None
+    return None
+
+
 def serve(
     supervisor: Supervisor,
     host: str,
     port: int,
     on_reload: Callable[[], None] | None = None,
-    on_cancel: Callable[[int], Any] | None = None,
+    on_queue: Callable[[str, int | None, str | None], Any] | None = None,
     on_add: Callable[..., Any] | None = None,
     on_autostart: Callable[[str, str], Any] | None = None,
     on_remove: Callable[[str], Any] | None = None,
@@ -618,7 +748,7 @@ def serve(
     one the server binds ``host:port`` itself.
     """
     server = ControlServer(
-        (host, port), supervisor, on_reload, on_cancel, on_add, on_autostart,
+        (host, port), supervisor, on_reload, on_queue, on_add, on_autostart,
         on_remove, on_restore, on_complete, on_suggest, sock, federation,
     )
     thread = threading.Thread(target=server.serve_forever, name="tensorwatch-httpd", daemon=True)

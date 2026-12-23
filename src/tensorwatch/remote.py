@@ -36,11 +36,16 @@ from typing import Any, Callable, Iterable, Mapping
 
 from . import proxy
 from .config import DEFAULT_REMOTE_COMMAND, RemoteSpec
+from .queue import JOB_LISTS
 
 #: Oldest remote API this manager can show (``supervisor.API_VERSION``).
 MIN_API = 2
 #: Marks requests from this manager to a remote; must match ``httpd.PEER_HEADER``.
 PEER_HEADER = "X-TensorWatch-Peer"
+#: Its value while nobody here looks at boards, only at the queue; must match
+#: ``httpd.PEER_QUEUE``. An older remote takes any value for the first kind.
+PEER_BOARDS = "1"
+PEER_QUEUE = "queue"
 #: Where ``tensorwatch install`` puts the command, for a login shell whose
 #: PATH does not include it when SSH runs a command without a terminal.
 FALLBACK_COMMAND = "~/.local/bin/tensorwatch"
@@ -198,7 +203,7 @@ class SSH:
 
 
 def request(
-    upstream: proxy.Upstream, method: str, path: str, timeout: float = 10.0
+    upstream: proxy.Upstream, method: str, path: str, timeout: float = 10.0, peer: str = PEER_BOARDS
 ) -> tuple[int, bytes]:
     """One request to a remote TensorWatch through its link."""
     for attempt in (1, 2):
@@ -208,7 +213,7 @@ def request(
             if conn.sock is None:
                 conn.connect()  # now, so the timeout below applies to this request too
             conn.sock.settimeout(timeout)
-            conn.request(method, path, headers={"Host": "localhost", PEER_HEADER: "1"})
+            conn.request(method, path, headers={"Host": "localhost", PEER_HEADER: peer})
             response = conn.getresponse()
             body = response.read()
         except (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected):
@@ -233,7 +238,7 @@ def request(
 
 #: Remote timestamps (epoch seconds) that a clock difference would skew.
 _BOARD_TIMES = ("since", "next_attempt", "last_event")
-_JOB_TIMES = ("since", "queued_at")
+_JOB_TIMES = ("since", "queued_at", "finished_at")
 
 
 def _shift(payload: dict[str, Any], offset: float) -> None:
@@ -245,7 +250,7 @@ def _shift(payload: dict[str, Any], offset: float) -> None:
     if isinstance(snapshot, dict):
         if isinstance(snapshot.get("updated_at"), (int, float)):
             snapshot["updated_at"] += offset
-        for job in (*(snapshot.get("running") or ()), *(snapshot.get("queued") or ())):
+        for job in (job for jobs in JOB_LISTS for job in snapshot.get(jobs) or ()):
             for key in _JOB_TIMES:
                 if isinstance(job.get(key), (int, float)):
                     job[key] += offset
@@ -261,6 +266,7 @@ class RemoteLink:
         present: Callable[[], bool],
         ssh: str = "ssh",
         tag: str = "",
+        boards: Callable[[], bool] = lambda: True,
     ) -> None:
         self.spec = spec
         #: Distinguishes this link's sockets from another one to the same remote
@@ -268,6 +274,10 @@ class RemoteLink:
         self._stem = spec.name + tag
         self._publish = publish
         self._present = present
+        #: Whether someone here looks at boards, not only at the queue page.
+        #: Until then the remote is not asked to start its own.
+        self._boards = boards
+        self._asked_boards = False
         self._ssh_binary = ssh
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -449,9 +459,10 @@ class RemoteLink:
             raise classify_ssh(result.returncode, result.stderr or self._stderr_text())
         self._forward = target
         upstream = proxy.Upstream(path=str(forwarded))
+        self._asked_boards = self._boards()
         started, sent = time.monotonic(), time.time()
         try:
-            status, body = request(upstream, "GET", "/api/state")
+            status, body = request(upstream, "GET", "/api/state", peer=self._peer)
         except (OSError, http.client.HTTPException) as exc:
             upstream.close()
             raise LinkError(FAILED, f"its dashboard did not answer: {exc}") from exc
@@ -557,7 +568,7 @@ class RemoteLink:
             sock.connect(str(forwarded))
             sock.sendall(
                 b"GET /api/events HTTP/1.1\r\nHost: localhost\r\n"
-                + f"{PEER_HEADER}: 1\r\n".encode()
+                + f"{PEER_HEADER}: {self._peer}\r\n".encode()
                 + b"Accept: text/event-stream\r\n\r\n"
             )
             sock.settimeout(1.0)
@@ -592,6 +603,9 @@ class RemoteLink:
                     raise classify_ssh(self._master.returncode, self._stderr_text())
                 if now - last_data > STREAM_SILENCE:
                     raise LinkError(UNREACHABLE, f"no word from it for {STREAM_SILENCE:.0f}s")
+                if not self._asked_boards and self._boards():
+                    self._asked_boards = True
+                    self._ask("/api/state")
                 if now - last_ping >= self._ping_interval:
                     last_ping = now
                     self._ping()
@@ -612,17 +626,24 @@ class RemoteLink:
                     self._absorb(payload)
         return buffer
 
-    def _ping(self) -> None:
-        """Tell the remote it is still being watched, and time the round trip."""
+    @property
+    def _peer(self) -> str:
+        return PEER_BOARDS if self._asked_boards else PEER_QUEUE
+
+    def _ask(self, path: str) -> int | None:
+        """The status the remote answers a GET with; None without a connection."""
         upstream = self.upstream
         if upstream is None:
-            return
-        started = time.monotonic()
+            return None
         try:
-            status, _ = request(upstream, "GET", "/healthz", timeout=10.0)
+            return request(upstream, "GET", path, timeout=10.0, peer=self._peer)[0]
         except (OSError, http.client.HTTPException) as exc:
             raise LinkError(UNREACHABLE, f"it stopped answering ({exc})") from exc
-        if status == 200:
+
+    def _ping(self) -> None:
+        """Tell the remote it is still being watched, and time the round trip."""
+        started = time.monotonic()
+        if self._ask("/healthz") == 200:
             with self._lock:
                 self.latency = time.monotonic() - started
 
@@ -727,9 +748,11 @@ class Federation:
         publish: Callable[[], None],
         present: Callable[[], bool],
         ssh: str | None = None,
+        boards: Callable[[], bool] = lambda: True,
     ) -> None:
         self._publish = publish
         self._present = present
+        self._boards = boards
         self._ssh = ssh or default_ssh()
         self._links: dict[str, RemoteLink] = {}
         #: Links removed by a reload that are still shutting down.
@@ -765,7 +788,8 @@ class Federation:
             for name, spec in wanted.items():
                 link = self._links.get(name)
                 if link is None:
-                    link = RemoteLink(spec, self._publish, self._present, self._ssh)
+                    link = RemoteLink(spec, self._publish, self._present, self._ssh,
+                                      boards=self._boards)
                     fresh.append(link)
                 ordered[name] = link
             self._links = ordered
@@ -835,7 +859,7 @@ def check(spec: RemoteSpec, ssh: str | None = None, timeout: float = 120.0) -> d
             done.set()
 
     link = RemoteLink(spec, publish, lambda: not done.is_set(), ssh or default_ssh(),
-                      tag=f".check{os.getpid()}")
+                      tag=f".check{os.getpid()}", boards=lambda: False)
     link.start()
     done.wait(timeout)
     link.shutdown()

@@ -307,6 +307,56 @@ def unset_key(text: str, name: str, key: str, table: str = "board") -> str:
     return "".join(lines)
 
 
+def _table(text: str, table: str) -> Block | None:
+    """Locate a plain ``[table]``, of which there is at most one."""
+    lines = text.splitlines(keepends=True)
+    header = re.compile(rf"\s*\[\s*{table}\s*\]")
+    start = next((index for index, line in enumerate(lines) if header.match(line)), None)
+    if start is None:
+        return None
+    end = next((index for index in range(start + 1, len(lines)) if _ends_block(lines[index], table)),
+               len(lines))
+    # As in blocks(): trailing comments belong to what comes next.
+    while end > start + 1 and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")):
+        end -= 1
+    return Block(name=table, data={}, start=start, end=end)
+
+
+def set_table(text: str, table: str, entry: Mapping[str, Any]) -> str:
+    """Set keys in ``[table]``, appending the table if it is not there."""
+    if _table(text, table) is None:
+        prefix = text if text.endswith("\n") or not text else text + "\n"
+        separator = "" if prefix.endswith("\n\n") or not prefix else "\n"
+        body = "".join(f"{key} = {render_value(value)}\n" for key, value in entry.items())
+        return f"{prefix}{separator}[{table}]\n{body}"
+    for key, value in entry.items():
+        block = _table(text, table)
+        assert block is not None
+        lines = text.splitlines(keepends=True)
+        found = _key_lines(lines, block)
+        index = found.get(key)
+        rendered = f"{key} = {render_value(value)}\n"
+        if index is None:
+            lines.insert(block.start + 1, rendered)
+        else:
+            # A hand-written array can span lines, up to the next key's.
+            after = min((other for other in found.values() if other > index), default=block.end)
+            lines[index:after] = [rendered]
+        text = "".join(lines)
+    return text
+
+
+def drop_table(text: str, table: str) -> str:
+    block = _table(text, table)
+    if block is None:
+        return text
+    lines = text.splitlines(keepends=True)
+    end = block.end
+    if end < len(lines) and not lines[end].strip():
+        end += 1
+    return "".join(lines[: block.start] + lines[end:])
+
+
 def write_atomic(path: Path, text: str) -> None:
     """Replace ``path`` atomically, following symlinks and keeping mode 0600.
 

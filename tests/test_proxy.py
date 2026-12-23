@@ -545,8 +545,13 @@ def test_board_traffic_does_not_count_as_a_window(boards):
     """A raw board tab must not keep TensorWatch alive; the dashboard does that."""
     supervisor = boards["supervisor"]
     supervisor._last_seen = supervisor._last_window = time.monotonic() - 50
+    supervisor._boards_wanted = False
+    request(boards["port"], "gpu-runs.gpu.localhost")
+    assert not supervisor._boards_wanted  # that one is over there
     request(boards["port"], "cleanrl.localhost")
     assert supervisor.idle_for() >= 50
+    # It does start the boards of a manager that was only started for the queue.
+    assert supervisor._boards_wanted
 
 
 # -------------------------------------------------------------------- remotes

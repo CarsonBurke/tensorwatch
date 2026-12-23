@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import tomllib
 from dataclasses import replace
 
 import pytest
@@ -295,3 +296,38 @@ def test_insert_only_accepts_one_free_board_block():
     for junk in (chunk + "[server]\nport = 1\n", "port = 1\n" + chunk, chunk + chunk, "nonsense"):
         with pytest.raises(registry.RegistryError, match="exactly one"):
             registry.insert(without, replace(taken, chunk=junk))
+
+
+def test_set_table_adds_updates_and_drops_a_plain_table():
+    entry = {"url": "https://box.example.ts.net", "users": ["a@example.com"]}
+    text = registry.set_table(SAMPLE, "share", entry)
+    assert text.startswith(SAMPLE) and tomllib.loads(text)["share"] == entry
+    assert registry.drop_table(text, "share").rstrip("\n") == SAMPLE.rstrip("\n")
+    assert registry.drop_table(SAMPLE, "share") == SAMPLE
+    assert registry.set_table(text, "share", entry) == text
+
+
+def test_set_table_keeps_comments_and_replaces_multiline_values():
+    text = """# mine
+[share]  # the queue page
+# who
+users = [
+  "a@example.com",
+  "b@example.com",
+]
+url = "https://old.example.ts.net"
+
+# the board I use most
+[[board]]
+name = "a"
+logdir = "/a"
+"""
+    updated = registry.set_table(text, "share", {"url": "https://new.example.ts.net", "users": ["c@example.com"]})
+    data = tomllib.loads(updated)
+    assert data["share"] == {"url": "https://new.example.ts.net", "users": ["c@example.com"]}
+    assert data["board"] == [{"name": "a", "logdir": "/a"}]
+    for comment in ("# mine", "# the queue page", "# who", "# the board I use most"):
+        assert comment in updated
+    dropped = registry.drop_table(updated, "share")
+    assert "share" not in tomllib.loads(dropped)
+    assert dropped.startswith("# mine") and "# the board I use most\n[[board]]" in dropped

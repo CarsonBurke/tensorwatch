@@ -331,7 +331,7 @@ button.sect:hover { color: var(--fg); }
 .job .glyph { display: grid; place-items: center; color: var(--accent); }
 .job .glyph svg.icon { width: 10px; height: 10px; stroke-width: 2.4; }
 .job.queued .glyph { color: var(--idle); }
-.job.held .glyph { color: var(--warn); }
+.job.held .glyph, .job.needs_attention .glyph { color: var(--warn); }
 .job .jname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--fg-2); }
 .job.running .jname { color: var(--fg); font-weight: 500; }
 .job .when { font-size: 12px; color: var(--fg-4); white-space: nowrap; }
@@ -345,6 +345,7 @@ button.sect:hover { color: var(--fg); }
 }
 .more:hover { background: var(--accent-bg); }
 .more kbd { margin-left: auto; }
+.more svg.icon { width: 13px; height: 13px; }
 .queue-error {
   margin: 2px 2px 6px; padding: 7px 10px; border-radius: 8px;
   background: var(--bad-bg); color: var(--bad); font-size: 12px;
@@ -477,19 +478,14 @@ table.t { width: 100%; border-collapse: collapse; }
 }
 .t tr:hover .rowacts > *, .t tr:focus-within .rowacts > *, .t .rowacts .confirm { opacity: 1; }
 @container (max-width: 1150px) {
-  .t .c-port, .t .c-cpu, .t .c-up, .t .c-limit { display: none; }
+  .t .c-port, .t .c-cpu, .t .c-up { display: none; }
   .t .nm small { max-width: 220px; }
 }
 .mode { display: inline-flex; align-items: center; gap: 6px; color: var(--fg-2); }
 .mode svg.icon { width: 13px; height: 13px; color: var(--fg-4); }
-.limit { display: inline-flex; align-items: center; gap: 8px; }
-.limit .bar { width: 60px; height: 5px; border-radius: 3px; background: var(--line); overflow: hidden; }
-.limit .bar i { display: block; height: 100%; background: var(--accent); }
 .boardlink { padding: 0; border: 0; background: none; color: var(--accent); font-size: 13px; }
 .boardlink:hover { text-decoration: underline; text-underline-offset: 3px; }
 .legend { color: var(--fg-4); font-size: 12.5px; line-height: 2.1; }
-
-.t td.when { padding-right: 20px; }
 
 /* palette */
 .palette { position: fixed; inset: 0; z-index: 20; display: grid; place-items: start center; padding-top: 13vh; background: var(--backdrop); }
@@ -629,4 +625,81 @@ body.solo iframe.pane { position: fixed; }
 .solo-banner {
   position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 2;
   padding: 6px 12px; border-radius: 8px; background: var(--toast); color: #fff; font-size: 12.5px;
+}
+
+/* ==================================================================== queue */
+
+/* The list of jobs, on the overview and on the queue page. */
+.jq-head { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; margin: 0 0 10px; }
+.jq-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.jq-head .note { display: inline-flex; align-items: center; gap: 8px; margin-right: auto; font-size: 12.5px; color: var(--fg-4); }
+.jq-head .note.warn { color: var(--warn); }
+.jq-head .note.bad { color: var(--bad); }
+.jq-head svg.icon, .jr svg.icon { width: 13px; height: 13px; }
+.jq { margin-bottom: 32px; }
+.jq h4 { display: flex; gap: 8px; margin: 18px 2px 6px; font-size: 12px; font-weight: 500; color: var(--fg-3); }
+.jq h4 span { color: var(--fg-4); font-weight: 400; }
+.jq-empty { margin: 0; padding: 18px 16px; border: 1px solid var(--line); border-radius: 12px; color: var(--fg-4); }
+.jl {
+  margin: 0; padding: 0; list-style: none; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--raised); box-shadow: var(--shadow);
+}
+.jr {
+  position: relative;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 12px; align-items: center;
+  min-height: 56px; padding: 9px 12px 10px 16px;
+}
+.jr + .jr { border-top: 1px solid var(--line-soft); }
+.jr-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--fg-2); }
+.jr.active .jr-name, .jr.lost .jr-name { color: var(--fg); font-weight: 600; }
+.jr-meta { font-size: 12.5px; color: var(--fg-3); }
+/* The dot stays with what precedes it, so no line starts with one. */
+.jr-meta > span:not(:empty):not(:last-child)::after { content: " · "; color: var(--fg-4); }
+.jr-meta .boardlink { font-size: inherit; }
+.jr-meta .ok { color: var(--ok); }
+.jr-meta .bad, .jr.lost .jr-meta > span:first-child { color: var(--bad); }
+.jr-acts { display: flex; gap: 6px; }
+.jr-ask {
+  grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 -4px; padding: 8px 8px 8px 12px; border-radius: 9px; background: var(--bad-bg);
+}
+.jr-ask p { flex: 1 1 260px; margin: 0; font-size: 13px; }
+.jr-meter { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: var(--line-soft); }
+.jr-meter i { display: block; height: 100%; background: var(--accent); }
+.jr-meter i.near { background: var(--warn); }
+
+/* The queue in a window of its own (queue.html), which is mostly a phone's. */
+#queues { transition: opacity 0.2s; }
+/* Not live. The delay hides reconnects that take a moment. */
+#queues[inert] { opacity: 0.55; transition-delay: 0.6s; }
+body.queue-page { display: block; overflow: visible; height: auto; min-height: 100%; }
+.qp {
+  max-width: 760px; margin: 0 auto;
+  padding: max(20px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 96px max(16px, env(safe-area-inset-left));
+}
+.qp > header { display: flex; align-items: center; gap: 10px; margin-bottom: 20px; }
+.qp > header img { border-radius: 6px; }
+.qp h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.02em; }
+.qp .jq-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 12px; }
+.qp .jq-head h3 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qp .jq-head .btn { grid-area: 1 / 2 / 3; }
+.qp .machine-off { margin: 0 0 24px; }
+.qp .machine-off h3 { margin: 0 0 4px; font-size: 15px; font-weight: 600; }
+.qp .machine-off p { margin: 0; color: var(--fg-3); overflow-wrap: anywhere; }
+.qp .machine-off p.bad { color: var(--bad); }
+.queue-page #toasts {
+  position: fixed; width: 100%; padding: 0 12px; bottom: max(20px, env(safe-area-inset-bottom));
+}
+.queue-page .toast { max-width: 100%; }
+@media (pointer: coarse) {
+  /* Fingers, not a pointer: 44px is the smallest target that is easy to hit. */
+  .queue-page { font-size: 15px; -webkit-text-size-adjust: 100%; }
+  .queue-page .btn.sm { height: 44px; padding: 0 14px; font-size: 14px; border-radius: 10px; }
+  .queue-page .jr { min-height: 64px; }
+  .queue-page .jr-meta, .queue-page .jq h4, .queue-page .jq-head .note { font-size: 13.5px; }
+  .queue-page .jr-ask p { font-size: 14.5px; }
+  .queue-page .jr-ask .btn { flex: 1; justify-content: center; }
+  .queue-page .btn:hover { background: var(--raised); }
+  .queue-page .btn.primary:hover { background: var(--accent); }
+  .queue-page .btn.confirm:hover { background: var(--bad); }
 }

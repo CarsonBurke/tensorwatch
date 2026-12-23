@@ -83,13 +83,16 @@ class Route:
     label: str = ""
     #: The remote machine the board lives on, or None for this machine.
     remote: str | None = None
+    #: The queue page as the tailnet reaches it (``config.ShareSpec``).
+    shared: bool = False
 
     @property
     def dashboard(self) -> bool:
-        return not self.label
+        return not self.label and not self.shared
 
 
 DASHBOARD = Route()
+SHARED = Route(shared=True)
 
 
 def split_host(raw: str | None) -> tuple[str, int | None] | None:
@@ -146,6 +149,20 @@ def classify(raw_host: str | None) -> Route | None:
     if len(labels) == 3:
         return Route(label=labels[0], remote=labels[1])
     return None
+
+
+def forwarded(headers: Iterable[str]) -> frozenset[str]:
+    """The header names, lowercased, by which a reverse proxy gives itself away.
+
+    ``tailscale serve`` sets both kinds on everything it forwards, replacing
+    what the client sent, but the Host stays the client's. Tailscale only
+    forwards the names it serves today; whether a loopback Host opens the
+    dashboard must not rest on that.
+    """
+    return frozenset(
+        name for name in map(str.lower, headers)
+        if name in ("forwarded", "via") or name.startswith(("x-forwarded-", "tailscale-"))
+    )
 
 
 def same_origin(origin: str, raw_host: str) -> bool:

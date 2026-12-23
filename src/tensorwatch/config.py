@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from typing import Any, Final, Mapping, Sequence
+from urllib.parse import urlsplit
 
 APP_NAME: Final = "tensorwatch"
 
@@ -73,6 +74,10 @@ UNSAFE_PORTS: Final = frozenset(
      2049, 3659, 4045, 4400, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
      6679, 6697, 10080}
 )
+
+
+#: Schemes ``tailscale serve`` offers a page over, and the port each implies.
+SHARE_PORTS: Final = {"https": 443, "http": 80}
 
 
 class ConfigError(Exception):
@@ -219,6 +224,29 @@ class QueueSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class ShareSpec:
+    """Where the tailnet reaches the queue page, and who may.
+
+    ``tailscale serve`` forwards that address to the dashboard port and names
+    the Tailscale user behind each request.
+    """
+
+    #: The page's origin, such as ``https://gpu-box.example.ts.net``.
+    url: str
+    #: Tailscale logins that may see and control the queue.
+    users: tuple[str, ...]
+
+    @property
+    def address(self) -> tuple[str, int]:
+        parsed = urlsplit(self.url)
+        return parsed.hostname or "", parsed.port or SHARE_PORTS[parsed.scheme]
+
+    @property
+    def scheme(self) -> str:
+        return urlsplit(self.url).scheme
+
+
+@dataclass(frozen=True, slots=True)
 class RemoteSpec:
     """Another machine's TensorWatch, reached over SSH."""
 
@@ -247,6 +275,7 @@ class Config:
     #: ports never move on the next start.
     assigned_ports: Mapping[str, int] = field(default_factory=dict)
     remotes: tuple[RemoteSpec, ...] = ()
+    share: ShareSpec | None = None
 
     @cached_property
     def hosts(self) -> Mapping[str, str]:
@@ -486,7 +515,7 @@ def parse(text: str, path: Path | None = None) -> Config:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path or '<config>'}: {exc}") from exc
 
-    unknown = sorted(set(data) - {"server", "defaults", "board", "queue", "remote"})
+    unknown = sorted(set(data) - {"server", "defaults", "board", "queue", "remote", "share"})
     if unknown:
         raise ConfigError(f"unknown top-level table(s): {', '.join(unknown)}")
 
@@ -542,7 +571,33 @@ def parse(text: str, path: Path | None = None) -> Config:
         queue=queue,
         assigned_ports=assigned,
         remotes=tuple(remotes),
+        share=_share_from(data["share"]) if "share" in data else None,
     )
+
+
+def _share_from(raw: Any) -> ShareSpec:
+    if not isinstance(raw, Mapping):
+        raise ConfigError("share must be a table ([share])")
+    reader = _Reader(raw, "share")
+    reader.unknown(("url", "users"))
+    url = (reader.str_("url") or "").rstrip("/").lower()
+    try:
+        parsed = urlsplit(url)
+        host, port = parsed.hostname or "", parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"share.url {url!r}: {exc}") from exc
+    origin = f"{parsed.scheme}://{host}" + (f":{port}" if port else "")
+    # A loopback name reaches the whole dashboard; the shared page must not.
+    if (parsed.scheme not in SHARE_PORTS or url != origin or "." not in host
+            or host in LOOPBACK_HOSTS or host.endswith(".localhost")):
+        raise ConfigError(
+            f"share.url must be a tailnet address like https://gpu-box.example.ts.net, got {url!r}")
+    if port == SHARE_PORTS[parsed.scheme]:
+        url = f"{parsed.scheme}://{host}"  # as browsers write it in Origin
+    users = tuple(user.strip() for user in reader.strlist("users", ()) if user.strip())
+    if not users:
+        raise ConfigError("share.users must name at least one Tailscale login")
+    return ShareSpec(url=url, users=users)
 
 
 def _remote_from(raw: Mapping[str, Any], index: int) -> RemoteSpec:
