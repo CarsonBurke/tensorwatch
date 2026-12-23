@@ -8,6 +8,10 @@ queue changes.
 Mutations such as cancel use a separate request/response connection. They must
 not share the subscription socket: any further bytes on that stream end it.
 
+mlqd measures what each running job uses, but a quiet queue pushes nothing, so
+those readings go stale. While someone is watching and a job runs, a second
+thread asks for ``status`` every few seconds, which makes mlqd measure again.
+
 Wire format (mlqueue/src/protocol.rs): big-endian u32 length prefix followed by
 JSON. The reply payload of a subscription frame is the same ``status`` view that
 ``mlq status --json`` prints, so one parser serves both.
@@ -17,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import struct
 import threading
@@ -30,8 +35,26 @@ from typing import AbstractSet, Any, Callable, Mapping, Sequence
 PROTOCOL_VERSION = 8
 #: Mirrors the daemon's ``DEFAULT_MAX_FRAME_BYTES``; a bigger prefix is a desync.
 MAX_FRAME_BYTES = 1 << 20
+#: States mlq reports for work that occupies a slot.
+ACTIVE_STATES = ("running", "starting")
+#: mlqd lost the run's supervisor and cannot tell whether the command is still
+#: alive. Its slot stays taken until ``mlq recover`` settles it.
+LOST_CONTACT = "needs_attention"
 #: States mlq reports for work that has not finished yet.
-LIVE_STATES = ("running", "queued", "held", "ready", "pending")
+LIVE_STATES = (*ACTIVE_STATES, LOST_CONTACT, "queued", "held", "ready", "pending")
+#: Finished jobs a snapshot keeps, newest first, and how far back it looks.
+RECENT = 5
+RECENT_WINDOW = 24 * 60 * 60.0
+#: Seconds between usage readings while someone watches a running job.
+USAGE_INTERVAL = 5.0
+#: Another job's name inside a wait reason ("after sweep-lr1e4").
+REF_NAME_LIMIT = 28
+OUTCOME_LIMIT = 80
+#: The lists of jobs a snapshot has.
+JOB_LISTS = ("running", "queued", "attention", "recent")
+#: What a viewer may ask mlqd to do to one job, and to the whole queue.
+JOB_ACTIONS = ("cancel", "release", "retry")
+QUEUE_ACTIONS = ("pause", "unpause")
 RECONNECT_BACKOFF = (1.0, 2.0, 5.0, 10.0, 30.0)
 #: A subscription that lasted this long was healthy: the next failure restarts the
 #: backoff ladder instead of inheriting an old outage's delay.
@@ -82,9 +105,27 @@ class QueueJob:
     queued_at: float | None
     time_limit: float | None
     attempts: str
+    #: What a waiting job waits for, in words ("after sweep-lr1e4").
+    wait: str = ""
+    #: Where it stands: "next", "ready", "after" another job, or "held".
+    standing: str = ""
+    cancelling: bool = False
+    #: What a running job uses, from mlqd: percent of one core, and bytes.
+    cpu: float | None = None
+    vram: int | None = None
+    memory: int | None = None
+    #: How a finished job ended, beyond its state ("exit code 1"), and when.
+    outcome: str = ""
+    finished_at: float | None = None
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
+
+    @property
+    def signature(self) -> tuple[Any, ...]:
+        """What changed about a job, leaving out readings that always do."""
+        return (self.id, self.state, self.priority, self.reason, self.wait, self.boards,
+                self.time_limit, self.attempts, self.cancelling, self.finished_at)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,9 +135,16 @@ class QueueSnapshot:
     connected: bool = False
     error: str | None = None
     running: tuple[QueueJob, ...] = ()
+    #: Waiting jobs in the order the scheduler will take them; held ones last.
     queued: tuple[QueueJob, ...] = ()
+    #: Runs mlqd lost contact with.
+    attention: tuple[QueueJob, ...] = ()
+    #: The last few finished jobs, newest first.
+    recent: tuple[QueueJob, ...] = ()
     active_leases: int = 0
     effective_limit: int | None = None
+    #: Nothing new starts until someone resumes the queue.
+    paused: bool = False
     admission_blocked: bool = False
     protected_job: int | None = None
     updated_at: float = 0.0
@@ -107,8 +155,11 @@ class QueueSnapshot:
             "error": self.error,
             "running": [job.to_json() for job in self.running],
             "queued": [job.to_json() for job in self.queued],
+            "attention": [job.to_json() for job in self.attention],
+            "recent": [job.to_json() for job in self.recent],
             "active_leases": self.active_leases,
             "effective_limit": self.effective_limit,
+            "paused": self.paused,
             "admission_blocked": self.admission_blocked,
             "protected_job": self.protected_job,
             "updated_at": self.updated_at,
@@ -122,14 +173,123 @@ class QueueSnapshot:
             self.error,
             self.active_leases,
             self.effective_limit,
+            self.paused,
             self.admission_blocked,
-            tuple((job.id, job.state, job.reason, job.boards) for job in self.running),
-            tuple((job.id, job.state, job.reason, job.boards) for job in self.queued),
+            *(
+                tuple(job.signature for job in jobs)
+                for jobs in (self.running, self.queued, self.attention, self.recent)
+            ),
         )
 
 
 def _ms(value: Any) -> float | None:
     return value / 1000.0 if isinstance(value, (int, float)) and value else None
+
+
+def _elide(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+#: What mlqd measured to be in a job's way (``Blocker`` in mlqueue's controller),
+#: which it sends alone or after the scheduler's own reason.
+_BLOCKERS = {
+    "waiting_for_memory": "waiting for memory",
+    "waiting_for_cpus": "waiting for CPUs",
+    "waiting_for_vram": "waiting for VRAM",
+    "needs_idle_queue": "waiting for an empty queue",
+    "exceeds_host": "needs more than the machine has free",
+    "pressure_backoff": "waiting for the machine to calm down",
+    "ramp_limit": "waiting for newly started jobs to settle",
+    "legacy_drain": "waiting for older jobs to finish",
+}
+#: The order waiting jobs are listed in: the one the scheduler drains for, then
+#: what is ready, then what waits on another job. Nothing but a release starts a
+#: held one.
+_STANDINGS = ("next", "ready", "after", "held")
+
+
+def _jobs_in(detail: str, names: Mapping[int, str]) -> list[str]:
+    """The jobs mlqd numbers in ``job 12 (pri 10)`` or ``jobs [3, 4]``, by name.
+
+    Named rather than numbered, because the reader sees them in the same list.
+    """
+    return [
+        _elide(names[job], REF_NAME_LIMIT) if job in names else f"#{job}"
+        for job in map(int, re.findall(r"[0-9]+", detail))
+    ]
+
+
+def _wait(raw: Mapping[str, Any], names: Mapping[int, str]) -> tuple[str, str]:
+    """What a waiting job waits for, in words, and where that leaves it.
+
+    From mlqd's eligibility code (``waiting_for_higher_priority: job 9190 (pri
+    10)``). cosmicbar's mlq extension says it the same way.
+    """
+    code, _, detail = str(raw.get("eligibility") or raw.get("state") or "").partition(": ")
+    # A priority after the job reads as a second one, so only a list has several.
+    jobs = _jobs_in(detail, names)
+    other = jobs[0] if jobs else "another job"
+    blocker = next((words for name, words in _BLOCKERS.items() if name in (code, *re.findall(r"\w+", detail))), "")
+    match code:
+        case "protected_drain":
+            return f"next, {blocker or 'when a slot frees'}", "next"
+        case "supersedes_lower_priority":
+            return f"next, ahead of {other}", "next"
+        case "waiting_for_slot" | "waiting_for_higher_priority" | "queued":
+            # Behind the job above it in the list; naming that one on every row
+            # would repeat one fact all the way down.
+            return "queued", "ready"
+        case _ if blocker:
+            # Room, not rank, is what it waits for, whatever else mlqd says.
+            return blocker, "ready"
+        case "backfill_window_open" | "backfill_eligible":
+            return f"may fit in before {other}", "ready"
+        case "waiting_for_retry_delay":
+            return "retrying shortly", "ready"
+        case "behind_backfill_cutoff" | "backfill_bypass_consumed":
+            return f"after {other}", "after"
+        case "waiting_for_dependencies":
+            more = f" and {len(jobs) - 1} more" if len(jobs) > 1 else ""
+            return (f"after {other}{more}" if jobs else "after its dependencies"), "after"
+        case "held":
+            return "held", "held"
+        case _:
+            # A code this build does not know still reads better than nothing.
+            return code.replace("_", " "), "ready"
+
+
+def _outcome(raw: Mapping[str, Any], names: Mapping[int, str]) -> str:
+    """How a job ended, without what its state already says."""
+    reason = str(raw.get("stateReason") or "")
+    if reason in ("", "cancelled by request"):
+        return ""
+    if match := re.fullmatch(r"command exited with code (\S+)", reason):
+        return f"exit code {match[1]}"
+    if match := re.fullmatch(r"command terminated by signal (\S+)", reason):
+        return f"signal {match[1]}"
+    if match := re.fullmatch(r"time limit of ([0-9]+) ms exceeded", reason):
+        minutes = round(int(match[1]) / 60_000)
+        hours, minutes = divmod(minutes, 60)
+        spent = " ".join(part for part in (
+            f"{hours} h" if hours else "", f"{minutes} min" if minutes or not hours else "",
+        ) if part)
+        return f"hit its {spent} limit"
+    if match := re.fullmatch(r"prerequisite jobs (\[.*\]) did not satisfy required outcomes", reason):
+        return f"{' and '.join(_jobs_in(match[1], names)[:2]) or 'a dependency'} did not succeed"
+    return _elide(reason.removeprefix("cancelled "), OUTCOME_LIMIT)
+
+
+def _usage(view: Mapping[str, Any]) -> dict[int, dict[str, Any]]:
+    """Job id -> what mlqd last measured it using."""
+    found: dict[int, dict[str, Any]] = {}
+    for raw in (view.get("telemetry") or {}).get("jobs") or ():
+        cpu = raw.get("cpuUsedMillis")
+        found[int(raw.get("job") or 0)] = {
+            "cpu": cpu / 10.0 if isinstance(cpu, (int, float)) else None,
+            "vram": raw.get("vramUsed"),
+            "memory": raw.get("resident"),
+        }
+    return found
 
 
 def _boards_for(
@@ -221,17 +381,26 @@ def parse(
     writing: AbstractSet[str] = frozenset(),
 ) -> QueueSnapshot:
     """Turn an mlq ``status`` view into a snapshot."""
+    now = time.time()
+    jobs = view.get("jobs") or ()
+    names = {int(raw.get("id") or 0): str(raw.get("name") or "?") for raw in jobs}
+    usage = _usage(view)
     running: list[QueueJob] = []
-    queued: list[QueueJob] = []
-    for raw in view.get("jobs") or ():
+    queued: list[tuple[tuple[Any, ...], QueueJob]] = []
+    attention: list[QueueJob] = []
+    recent: list[QueueJob] = []
+    for raw in jobs:
         state = str(raw.get("state") or "")
-        if state not in LIVE_STATES:
+        finished = _ms(raw.get("finishedAt"))
+        if state not in LIVE_STATES and (finished is None or now - finished > RECENT_WINDOW):
             continue
         cwd = str(raw.get("cwd") or "")
         attempt_count = raw.get("attemptCount")
         max_attempts = raw.get("maxAttempts")
         args = [str(token) for token in (raw.get("args") or ())]
         boards = _boards_for(cwd, args, board_dirs, writing)
+        waiting = state in LIVE_STATES and state not in (*ACTIVE_STATES, LOST_CONTACT)
+        wait, standing = _wait(raw, names) if waiting else ("", "")
         job = QueueJob(
             id=int(raw.get("id") or 0),
             name=str(raw.get("name") or "?"),
@@ -242,7 +411,8 @@ def parse(
             project=Path(cwd).name if cwd else "",
             boards=boards,
             board=boards[0] if boards else None,
-            since=_ms(raw.get("updatedAt")),
+            # A job's other changes move updatedAt too; an older mlqd has no more.
+            since=_ms(raw.get("startedAt")) or _ms(raw.get("updatedAt")),
             queued_at=_ms(raw.get("createdAt")),
             time_limit=(raw["timeLimitMs"] / 1000.0) if raw.get("timeLimitMs") else None,
             attempts=(
@@ -250,23 +420,44 @@ def parse(
                 if isinstance(attempt_count, int) and isinstance(max_attempts, int)
                 else ""
             ),
+            wait=wait,
+            standing=standing,
+            cancelling=bool(raw.get("cancelRequested")),
+            outcome=_outcome(raw, names) if finished is not None else "",
+            finished_at=finished,
+            **(usage.get(int(raw.get("id") or 0), {}) if state in ACTIVE_STATES else {}),
         )
-        (running if state == "running" else queued).append(job)
+        if state in ACTIVE_STATES:
+            running.append(job)
+        elif state == LOST_CONTACT:
+            attention.append(job)
+        elif waiting:
+            sequence = raw.get("readySequence")
+            queued.append(((
+                _STANDINGS.index(standing), -job.priority,
+                sequence if isinstance(sequence, int) else float("inf"), job.id,
+            ), job))
+        else:
+            recent.append(job)
 
-    queued.sort(key=lambda job: (-job.priority, job.id))
+    queued.sort(key=lambda entry: entry[0])
     running.sort(key=lambda job: job.since or 0.0)
+    recent.sort(key=lambda job: -(job.finished_at or 0.0))
     reservation = view.get("reservation") or {}
     limit = view.get("effectiveLimit")
     return QueueSnapshot(
         connected=True,
         error=None,
         running=tuple(running),
-        queued=tuple(queued),
+        queued=tuple(job for _, job in queued),
+        attention=tuple(attention),
+        recent=tuple(recent[:RECENT]),
         active_leases=int(view.get("activeLeases") or 0),
         effective_limit=int(limit) if isinstance(limit, int) else None,
+        paused=bool(view.get("paused")),
         admission_blocked=bool(view.get("admissionBlocked")),
         protected_job=reservation.get("protectedJob"),
-        updated_at=time.time(),
+        updated_at=now,
     )
 
 
@@ -296,46 +487,58 @@ class QueueError(Exception):
         self.code = code
 
 
-def cancel(
-    job: int,
+def act(
+    action: str,
+    job: int | None = None,
     path: Path | None = None,
     *,
-    force: bool = False,
     timeout: float = 5.0,
-) -> Mapping[str, Any]:
-    """Cancel one mlq job over a request/response connection.
+) -> None:
+    """Do one of :data:`JOB_ACTIONS` to a job, or of :data:`QUEUE_ACTIONS` to the queue.
 
-    Queued and held work becomes terminal immediately. Running work is signalled
-    and stays live until the process group drains.
+    Cancelling queued or held work ends it at once. Running work is signalled and
+    stays live until its process group drains.
     """
-    if job < 1:
-        raise QueueError(f"invalid job id {job}", "invalid_argument")
-    target = path or socket_path()
+    op: dict[str, Any] = {"type": action}
+    if action in JOB_ACTIONS:
+        if job is None or job < 1:
+            raise QueueError(f"invalid job id {job}", "invalid_argument")
+        op["job"] = job
+        if action == "cancel":
+            op["force"] = False
+    elif action not in QUEUE_ACTIONS or job is not None:
+        raise QueueError(f"unknown queue action {action!r}", "invalid_argument")
+    request = encode_request(op, idempotency_key=uuid.uuid4().hex)
+    check_reply(_exchange(request, path or socket_path(), timeout),
+                "job" if action in JOB_ACTIONS else "paused")
+
+
+def _exchange(request: bytes, target: Path, timeout: float) -> bytes:
+    """Send one request on a connection of its own and return the reply frame."""
     if not target.exists():
-        raise QueueError(f"mlqd socket not found at {target}")
+        # Without its path: whoever the queue page is shared with may read this.
+        raise QueueError("mlq is not running")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(timeout)
             sock.connect(str(target))
-            sock.sendall(
-                encode_request(
-                    {"type": "cancel", "job": job, "force": force},
-                    idempotency_key=uuid.uuid4().hex,
-                )
-            )
+            sock.sendall(request)
             frame = read_frame(sock)
-            if not frame:
-                raise QueueError("mlqd sent no reply")
-            return job_view(frame)
     except TimeoutError as exc:
         raise QueueError("mlqd did not answer") from exc
-    except (OSError, ConnectionError, json.JSONDecodeError, struct.error) as exc:
+    except (OSError, struct.error) as exc:
         raise QueueError(str(exc) or exc.__class__.__name__) from exc
+    if not frame:
+        raise QueueError("mlqd sent no reply")
+    return frame
 
 
-def job_view(frame: bytes) -> Mapping[str, Any]:
-    """Extract the ``job`` view from a mutation reply, or raise QueueError."""
-    payload = json.loads(frame)
+def check_reply(frame: bytes, expected: str) -> Mapping[str, Any]:
+    """The reply in ``frame``, or QueueError if mlqd refused or answered otherwise."""
+    try:
+        payload = json.loads(frame)
+    except ValueError as exc:
+        raise QueueError(f"mlqd sent an unreadable reply: {exc}") from exc
     error = payload.get("error")
     if error:
         raise QueueError(
@@ -343,9 +546,9 @@ def job_view(frame: bytes) -> Mapping[str, Any]:
             error.get("code"),
         )
     reply = payload.get("reply") or {}
-    if reply.get("type") != "job":
+    if reply.get("type") != expected:
         raise QueueError(f"unexpected reply {reply.get('type')!r}")
-    return reply.get("job") or {}
+    return reply
 
 
 def read_frame(sock: socket.socket) -> bytes | None:
@@ -419,6 +622,7 @@ class QueueSubscriber(threading.Thread):
         board_dirs: Callable[[], Mapping[str, Path]],
         on_change: Callable[[], None] | None = None,
         writing: Callable[[], AbstractSet[str]] | None = None,
+        watched: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(name="tensorwatch-queue", daemon=True)
         self._path = path
@@ -426,6 +630,11 @@ class QueueSubscriber(threading.Thread):
         #: Boards currently receiving data; breaks attribution ties.
         self._writing = writing or (lambda: frozenset())
         self._on_change = on_change
+        #: Whether anyone is looking; usage is only measured for them.
+        self._watched = watched or (lambda: False)
+        self._meter = threading.Thread(
+            target=self._measure, name="tensorwatch-queue-usage", daemon=True
+        )
         self._snapshot = QueueSnapshot()
         #: Last view received, kept so a registry reload can re-match boards
         #: without waiting for the queue to change.
@@ -439,6 +648,18 @@ class QueueSubscriber(threading.Thread):
     def snapshot(self) -> QueueSnapshot:
         with self._lock:
             return self._snapshot
+
+    def check_unstarted(self, job: int, seen: str) -> None:
+        """Refuse to cancel a job that began running after the asker last looked.
+
+        They were told it only leaves the queue; now it would end a run. A page
+        on a phone that just woke can be that far behind.
+        """
+        if seen in ACTIVE_STATES:
+            return
+        for current in self.snapshot().running:
+            if current.id == job:
+                raise QueueError(f"{current.name} is running by now, so it was not stopped", "invalid_state")
 
     def refresh(self) -> None:
         """Re-parse the last view, e.g. after the registry gained a board."""
@@ -459,6 +680,7 @@ class QueueSubscriber(threading.Thread):
     # ------------------------------------------------------------------- loop
 
     def run(self) -> None:
+        self._meter.start()
         attempt = 0
         while not self._stop.is_set():
             started = time.monotonic()
@@ -466,6 +688,8 @@ class QueueSubscriber(threading.Thread):
                 self._session()
                 attempt = 0
             except Exception as exc:  # a bad frame must degrade, not kill the thread
+                if self._stop.is_set():
+                    return  # shutdown() ended the session; mlq is fine
                 self._degrade(str(exc) or exc.__class__.__name__)
                 # A session that ran for a while was healthy; do not inherit the
                 # delay from an older outage.
@@ -501,6 +725,34 @@ class QueueSubscriber(threading.Thread):
         if changed and self._on_change is not None:
             self._on_change()
 
+    def _measure(self) -> None:
+        """Keep running jobs' usage current while someone watches."""
+        while not self._stop.wait(USAGE_INTERVAL):
+            snapshot = self.snapshot()
+            if not snapshot.connected or not snapshot.running or not self._watched():
+                continue
+            try:
+                frame = _exchange(encode_request({"type": "status"}), self._path, READ_TIMEOUT)
+                self._absorb_usage(status_view(frame))
+            except (QueueError, ConnectionError, ValueError):
+                continue  # the subscription reports a daemon that is gone
+
+    def _absorb_usage(self, view: Mapping[str, Any]) -> None:
+        """Take only the readings: the subscription alone says what the queue is.
+
+        This view was read on another connection, so it can be older than the
+        last pushed one, and must not bring back a job that has since ended.
+        """
+        usage = _usage(view)
+        with self._lock:
+            if self._view is not None:
+                self._view = {**self._view, "telemetry": view.get("telemetry")}
+            before = self._snapshot.running
+            running = tuple(replace(job, **usage.get(job.id, {})) for job in before)
+            self._snapshot = replace(self._snapshot, running=running)
+        if running != before and self._on_change is not None:
+            self._on_change()
+
     def _degrade(self, message: str) -> None:
         """Mark the queue offline but keep the last jobs, labelled as stale."""
         with self._lock:
@@ -518,9 +770,10 @@ def start(
     board_dirs: Callable[[], Mapping[str, Path]],
     on_change: Callable[[], None] | None = None,
     writing: Callable[[], AbstractSet[str]] | None = None,
+    watched: Callable[[], bool] | None = None,
 ) -> QueueSubscriber:
     """Start a subscriber thread; it reconnects on its own if mlqd is absent."""
-    subscriber = QueueSubscriber(path or socket_path(), board_dirs, on_change, writing)
+    subscriber = QueueSubscriber(path or socket_path(), board_dirs, on_change, writing, watched)
     subscriber.start()
     return subscriber
 
@@ -552,9 +805,9 @@ __all__: Sequence[str] = (
     "QueueJob",
     "QueueSnapshot",
     "QueueSubscriber",
-    "cancel",
+    "act",
+    "check_reply",
     "encode_request",
-    "job_view",
     "one_shot",
     "parse",
     "socket_path",

@@ -5,6 +5,7 @@ import socket
 import time
 import http.client
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from conftest import wait_until
 from tensorwatch import cli, httpd
 from tensorwatch.config import BoardSpec, Config, ServerSpec, load
+from tensorwatch.queue import QueueError, QueueJob, QueueSnapshot
 from tensorwatch.supervisor import Supervisor
 
 
@@ -62,6 +64,9 @@ def test_serves_dashboard_and_assets(stack):
     assert b'id="add-board"' in body
     assert b'id="add-board-dialog"' in body
     assert headers["Content-Type"].startswith("text/html")
+
+    status, headers, _ = fetch(f"{base}/static/queue.webmanifest")
+    assert status == 200 and headers["Content-Type"].startswith("application/manifest+json")
 
     status, headers, body = fetch(f"{base}/static/app.js")
     assert status == 200 and b"keep_warm" in body
@@ -235,58 +240,104 @@ def test_queue_cancel_unavailable_without_a_hook(stack):
     assert excinfo.value.code == 501
 
 
-def test_queue_cancel_rejects_a_bad_id(stack):
+def test_unknown_queue_actions_are_not_found(stack):
     base, _, _ = stack
-    for url in (f"{base}/api/queue/nope/cancel", f"{base}/api/queue/0/cancel"):
+    for path in ("nope/cancel", "0/cancel", "-1/cancel", "7/explode", "7/pause", "cancel", "7", "",
+                 "7/cancel/x", "\u0667/cancel"):
         with pytest.raises(urllib.error.HTTPError) as excinfo:
-            fetch(url, method="POST")
-        assert excinfo.value.code == 400
+            fetch(f"{base}/api/queue/{urllib.parse.quote(path)}", method="POST")
+        assert excinfo.value.code == 404, path
 
 
-def test_queue_cancel_drives_the_hook(home, tmp_path, fake_tb, free_port):
-    from tensorwatch.queue import QueueError
-
-    logdir = tmp_path / "runs"
-    logdir.mkdir()
-    board = BoardSpec(
-        name="fake",
-        port=free_port(),
-        logdir=logdir,
-        command=tuple(fake_tb),
-        autostart="manual",
-    )
-    cfg = Config(
-        server=ServerSpec(port=0, poll_interval=0.1, start_stagger=0.0),
-        boards=(board,),
-        path=tmp_path / "config.toml",
-    )
-    supervisor = Supervisor(cfg)
+@pytest.fixture
+def queued(home, tmp_path):
+    """A manager with a queue: (base, supervisor, queue calls)."""
+    supervisor = Supervisor(Config(
+        server=ServerSpec(port=0, poll_interval=0.1), path=tmp_path / "config.toml",
+        boards=(BoardSpec(name="secret-board", port=1, logdir=tmp_path, autostart="manual"),),
+    ))
+    supervisor.set_queue_source(lambda: QueueSnapshot(
+        connected=False, error="mlqd socket not found at /home/me/mlqd.sock", running=(
+            QueueJob(id=7, name="train", state="running", priority=0, reason="", cwd="/home/me/secret",
+                     project="project", boards=("secret-board",), board="secret-board", since=1.0, queued_at=1.0,
+                     time_limit=None, attempts=""),)))
+    supervisor.set_remote_source(lambda: [{
+        "name": "gpu", "label": "GPU box", "state": "error", "enabled": True, "ssh": "me@10.0.0.5",
+        "error": {"kind": "auth", "message": "me@10.0.0.5: Permission denied"},
+        "queue": {"connected": True, "running": [{"id": 1, "name": "old", "boards": ["secret-board"]}]},
+    }])
     supervisor.start()
-    cancelled: list[int] = []
+    calls: list[tuple[str, int | None, str | None]] = []
 
-    def on_cancel(job: int):
-        cancelled.append(job)
+    def on_queue(action: str, job: int | None, seen: str | None) -> None:
+        calls.append((action, job, seen))
         if job == 99:
             raise QueueError("not_found: job 99 not found", "not_found")
-        return {"id": job, "state": "cancelled"}
 
-    server = httpd.serve(supervisor, "127.0.0.1", 0, None, on_cancel)
-    base = f"http://127.0.0.1:{server.server_address[1]}"
+    server = httpd.serve(supervisor, "127.0.0.1", 0, None, on_queue)
     try:
-        _, _, body = fetch(f"{base}/api/queue/7/cancel", method="POST")
-        assert json.loads(body) == {"ok": True, "job": 7, "action": "cancel"}
-        assert cancelled == [7]
-
-        with pytest.raises(urllib.error.HTTPError) as excinfo:
-            fetch(f"{base}/api/queue/99/cancel", method="POST")
-        assert excinfo.value.code == 404
-        assert json.loads(excinfo.value.read())["error"] == "not_found: job 99 not found"
-        assert cancelled == [7, 99]
+        yield f"http://127.0.0.1:{server.server_address[1]}", supervisor, calls
     finally:
         server.shutdown()
         server.server_close()
         supervisor.shutdown()
 
+
+def refused(url: str, **kwargs) -> int:
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        fetch(url, **kwargs)
+    return excinfo.value.code
+
+
+def test_queue_actions_drive_the_hook(queued):
+    base, _, calls = queued
+    for path, call in (("7/cancel", ("cancel", 7)), ("7/release", ("release", 7)),
+                       ("7/retry", ("retry", 7)), ("pause", ("pause", None)),
+                       ("unpause", ("unpause", None))):
+        _, _, body = fetch(f"{base}/api/queue/{path}", method="POST")
+        assert json.loads(body) == {"ok": True, "job": call[1], "action": call[0]}
+        assert calls.pop() == (*call, None) and not calls
+    fetch(f"{base}/api/queue/7/cancel", method="POST", data=b'{"state": "queued"}')
+    assert calls.pop() == ("cancel", 7, "queued")
+    for body in (b"[]", b"{", b'{"state": 1}'):
+        assert refused(f"{base}/api/queue/7/cancel", method="POST", data=body) == 400
+    assert not calls
+
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        fetch(f"{base}/api/queue/99/cancel", method="POST")
+    assert excinfo.value.code == 404
+    assert json.loads(excinfo.value.read())["error"] == "not_found: job 99 not found"
+
+
+def test_the_queue_page_says_nothing_about_boards(queued):
+    base, _, _ = queued
+    _, response, body = fetch(f"{base}/api/queue")
+    assert response["Cache-Control"] == "no-store"
+    for private in (b"secret", b"/home/me", b"config", b"10.0.0.5"):
+        assert private not in body
+    view = json.loads(body)
+    assert set(view) == {"api", "queue", "remotes", "server", "now"}
+    assert view["queue"]["running"][0]["name"] == "train"
+    (link,) = view["remotes"]
+    assert link["error"] == {"kind": "auth"} and link["queue"]["running"] == [{"id": 1, "name": "old"}]
+    assert "paused" not in link["queue"]  # which tells the page what that remote can't do
+
+
+def test_the_queue_page_does_not_ask_for_boards(queued):
+    base, supervisor, _ = queued
+    asked: list[bool] = []
+    touch = supervisor.touch
+    supervisor.touch = lambda peer=False, boards=True: (asked.append(boards), touch(peer, boards))
+    for path in ("/queue", "/api/queue", "/static/style.css"):
+        fetch(f"{base}{path}")
+    fetch(f"{base}/api/queue/7/cancel", method="POST")
+    assert refused(f"{base}/api/remotes/x/api/queue/7/cancel", method="POST") == 404
+    assert asked == [False] * 5
+    fetch(f"{base}/api/state", headers={httpd.PEER_HEADER: httpd.PEER_QUEUE})
+    assert asked.pop() is False
+    fetch(f"{base}/api/state", headers={httpd.PEER_HEADER: "1"})
+    fetch(f"{base}/")
+    assert asked[-2:] == [True, True]
 
 
 def test_cross_origin_requests_are_refused(stack):

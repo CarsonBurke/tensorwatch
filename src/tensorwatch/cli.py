@@ -24,10 +24,10 @@ from . import __version__, activity, desktop, discover, httpd, queue, registry, 
 from .config import (
     AUTOSTART_MODES,
     DEFAULT_REMOTE_COMMAND,
-    Config,
-    ConfigError,
     NAME_RE,
     REMOTE_NAME_RE,
+    Config,
+    ConfigError,
     config_path,
     load,
     log_dir,
@@ -206,7 +206,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
-    supervisor = Supervisor(cfg)
+    supervisor = Supervisor(cfg, defer_boards=args.exit_when_idle)
     reload_requested = threading.Event()
     stop = threading.Event()
     current: dict[str, Config] = {"cfg": cfg}
@@ -247,12 +247,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 for name, sample in watcher.snapshot().items()
                 if activity.writing(sample)
             },
+            lambda: supervisor.watched,
         )
         supervisor.set_queue_source(subscriber.snapshot)
 
-    def do_cancel(job: int):
+    def do_queue(action: str, job: int | None, seen: str | None) -> None:
+        if action == "cancel" and job is not None and seen is not None:
+            subscriber.check_unstarted(job, seen)
         path = Path(current["cfg"].queue.socket).expanduser() if current["cfg"].queue.socket else None
-        return queue.cancel(job, path)
+        queue.act(action, job, path)
 
     ops = RegistryOps(path, do_reload, lambda: current["cfg"])
 
@@ -264,6 +267,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cfg.remotes,
         supervisor.publish,
         lambda: supervisor.window_idle_for() < current["cfg"].server.idle_exit,
+        boards=lambda: supervisor.board_window_idle_for() < current["cfg"].server.idle_exit,
     )
     supervisor.set_remote_source(federation.snapshot)
 
@@ -272,7 +276,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         cfg.server.host,
         cfg.server.port,
         ops.reload,
-        do_cancel if cfg.queue.enabled else None,
+        do_queue if cfg.queue.enabled else None,
         ops.add,
         ops.autostart,
         ops.remove,
@@ -1291,16 +1295,17 @@ def cmd_queue(args: argparse.Namespace) -> int:
 
     limit = f"/{snapshot.effective_limit}" if snapshot.effective_limit else ""
     print(f"{snapshot.active_leases}{limit} running, {len(snapshot.queued)} queued"
+          + (" (paused)" if snapshot.paused else "")
           + (" (admission blocked)" if snapshot.admission_blocked else ""))
     rows = []
-    for job in (*snapshot.running, *snapshot.queued):
+    for job in (*snapshot.attention, *snapshot.running, *snapshot.queued):
         age = _age(job.since if job.state == "running" else job.queued_at)
         rows.append([
             str(job.id), job.name, job.state, age,
-            job.reason or "-", job.board or "-", job.project or "-",
+            job.wait or "-", job.board or "-", job.project or "-",
         ])
     if rows:
-        print(_table(rows, ["job", "name", "state", "age", "reason", "board", "project"]))
+        print(_table(rows, ["job", "name", "state", "age", "waits", "board", "project"]))
     return 0
 
 

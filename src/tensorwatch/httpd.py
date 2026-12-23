@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from . import proxy
 from .config import AUTOSTART_MODES, BoardSpec
-from .queue import QueueError
+from .queue import JOB_ACTIONS, QUEUE_ACTIONS, QueueError
 from .supervisor import Supervisor
 
 WEB_ROOT = Path(__file__).parent / "web"
@@ -33,6 +33,8 @@ SSE_HEARTBEAT = 20.0
 #: another TensorWatch that shows this one's boards, or from the CLI (see
 #: ``Supervisor.touch``). Only windows make a manager connect to its remotes.
 PEER_HEADER = "X-TensorWatch-Peer"
+#: Its value from a TensorWatch where only the queue is looked at, no boards.
+PEER_QUEUE = "queue"
 #: The control API is unauthenticated, so the dashboard must not be framable:
 #: otherwise a page elsewhere can overlay it and harvest clicks on start/stop,
 #: which arrive with a legitimate same-origin Origin.
@@ -42,6 +44,10 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
 }
+
+#: Requests the queue page makes. They keep the manager up like any window, but
+#: ask for no boards (see ``Supervisor.touch``).
+QUEUE_PATHS = ("/queue", "/api/queue", "/static", "/healthz")
 
 #: Dashboard requests carry small JSON; anything bigger is refused unread.
 API_BODY_LIMIT = 1024 * 1024
@@ -72,7 +78,7 @@ class ControlServer(ThreadingHTTPServer):
         address: tuple[str, int],
         supervisor: Supervisor,
         on_reload: Callable[[], None] | None = None,
-        on_cancel: Callable[[int], Any] | None = None,
+        on_queue: Callable[[str, int | None, str | None], Any] | None = None,
         on_add: Callable[..., Any] | None = None,
         on_autostart: Callable[[str, str], Any] | None = None,
         on_remove: Callable[[str], Any] | None = None,
@@ -88,7 +94,7 @@ class ControlServer(ThreadingHTTPServer):
         self._upstreams: dict[tuple[str, int], proxy.Upstream] = {}
         self._upstreams_lock = threading.Lock()
         self.on_reload = on_reload
-        self.on_cancel = on_cancel
+        self.on_queue = on_queue
         self.on_add = on_add
         self.on_autostart = on_autostart
         self.on_remove = on_remove
@@ -208,8 +214,18 @@ class ControlHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin and not proxy.same_origin(origin, self.headers.get("Host") or ""):
             return False
-        self.supervisor.touch(peer=self._peer)
+        self._touch()
         return True
+
+    def _touch(self) -> None:
+        path = urlparse(self.path).path
+        if path.startswith("/api/remotes/"):
+            path = "/" + "/".join(path.split("/")[4:])  # what the remote is asked
+        queue_only = any(
+            path == root or path.startswith(root + "/") for root in QUEUE_PATHS
+        )
+        queue_only = queue_only or self.headers.get(PEER_HEADER) == PEER_QUEUE
+        self.supervisor.touch(peer=self._peer, boards=not queue_only)
 
     @property
     def _peer(self) -> bool:
@@ -261,6 +277,8 @@ class ControlHandler(BaseHTTPRequestHandler):
 
         if path == "/":
             return self._static("index.html")
+        if self._queue_page(path):
+            return
         if path.startswith("/boards/") and path.count("/") == 2:
             # A board in its own window. The page lives on this origin so that
             # it holds a dashboard stream: the manager must not exit under it.
@@ -300,6 +318,42 @@ class ControlHandler(BaseHTTPRequestHandler):
                 {"Cache-Control": "no-store"},
             )
         return self._error(HTTPStatus.NOT_FOUND, "not found")
+
+    def _queue_page(self, path: str) -> bool:
+        """Answer a GET the queue page makes; False if ``path`` is not one."""
+        if path == "/queue":
+            self._static("queue.html")
+        elif path == "/api/queue":
+            self._json(self.supervisor.state_json(queue_only=True))
+        elif path == "/api/queue/events":
+            self._events(queue_only=True)
+        else:
+            return False
+        return True
+
+    def _queue_action(self, parts: list[str], raw: bytes = b"") -> None:
+        """``pause``, ``unpause``, or ``<job>/<cancel|release|retry>``.
+
+        The body can say which ``state`` the asker saw the job in.
+        """
+        request = _queue_action(parts)
+        if request is None:
+            return self._error(HTTPStatus.NOT_FOUND, "no such queue action")
+        action, job = request
+        hook = self.server.on_queue  # type: ignore[attr-defined]
+        if hook is None:
+            return self._error(HTTPStatus.NOT_IMPLEMENTED, "queue control unavailable")
+        try:
+            seen = json.loads(raw).get("state") if raw else None
+        except (ValueError, AttributeError):
+            return self._error(HTTPStatus.BAD_REQUEST, "expected a JSON object")
+        if not isinstance(seen, str | None):
+            return self._error(HTTPStatus.BAD_REQUEST, "state must be a string")
+        try:
+            hook(action, job, seen)
+        except QueueError as exc:
+            return self._queue_error(exc)
+        return self._json({"ok": True, "job": job, "action": action})
 
     def _lookup(self, hook_name: str, key: str, *args: str) -> None:
         """Answer a read-only question about the filesystem through a hook."""
@@ -354,23 +408,8 @@ class ControlHandler(BaseHTTPRequestHandler):
         if parts == ["api", "boards"]:
             return self._add_board(raw)
 
-        if len(parts) == 4 and parts[:2] == ["api", "queue"] and parts[3] == "cancel":
-            try:
-                job = int(parts[2])
-            except ValueError:
-                return self._error(HTTPStatus.BAD_REQUEST, "job must be an integer")
-            if job < 1:
-                return self._error(HTTPStatus.BAD_REQUEST, "job must be a positive integer")
-            cancel_hook = self.server.on_cancel  # type: ignore[attr-defined]
-            if cancel_hook is None:
-                return self._error(HTTPStatus.NOT_IMPLEMENTED, "queue cancel unavailable")
-            try:
-                cancel_hook(job)
-            except QueueError as exc:
-                return self._queue_error(exc)
-            except Exception as exc:
-                return self._error(HTTPStatus.BAD_GATEWAY, str(exc))
-            return self._json({"ok": True, "job": job, "action": "cancel"})
+        if parts[:2] == ["api", "queue"]:
+            return self._queue_action(parts[2:], raw)
 
         if len(parts) == 4 and parts[:2] == ["api", "boards"]:
             name, action = unquote(parts[2]), parts[3]
@@ -478,6 +517,7 @@ class ControlHandler(BaseHTTPRequestHandler):
             spec = self.supervisor.config.by_label.get(route.label)
             if spec is None:
                 return self._board_error(HTTPStatus.NOT_FOUND, f"No board is registered as {raw_host}.")
+            self.supervisor.want_boards()
             upstream: proxy.Upstream | None = self.server.board_upstream(spec)  # type: ignore[attr-defined]
             # The peer marker is for this manager; the board never sees it.
             headers = proxy.forward_headers(self.headers.items(), drop=frozenset({PEER_HEADER.lower()}))
@@ -567,8 +607,8 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     # ----------------------------------------------------------------------- sse
 
-    def _events(self) -> None:
-        channel = self.supervisor.subscribe(peer=self._peer)
+    def _events(self, queue_only: bool = False) -> None:
+        channel = self.supervisor.subscribe(peer=self._peer, queue_only=queue_only)
         try:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream")
@@ -597,12 +637,22 @@ class ControlHandler(BaseHTTPRequestHandler):
             self.supervisor.unsubscribe(channel)
 
 
+def _queue_action(parts: list[str]) -> tuple[str, int | None] | None:
+    """What ``/api/queue/...`` asks for, or None when it names no such action."""
+    match parts:
+        case [action] if action in QUEUE_ACTIONS:
+            return action, None
+        case [job, action] if action in JOB_ACTIONS and job.isascii() and job.isdigit():
+            return (action, int(job)) if 0 < len(job) < 19 and int(job) else None
+    return None
+
+
 def serve(
     supervisor: Supervisor,
     host: str,
     port: int,
     on_reload: Callable[[], None] | None = None,
-    on_cancel: Callable[[int], Any] | None = None,
+    on_queue: Callable[[str, int | None, str | None], Any] | None = None,
     on_add: Callable[..., Any] | None = None,
     on_autostart: Callable[[str, str], Any] | None = None,
     on_remove: Callable[[str], Any] | None = None,
@@ -618,7 +668,7 @@ def serve(
     one the server binds ``host:port`` itself.
     """
     server = ControlServer(
-        (host, port), supervisor, on_reload, on_cancel, on_add, on_autostart,
+        (host, port), supervisor, on_reload, on_queue, on_add, on_autostart,
         on_remove, on_restore, on_complete, on_suggest, sock, federation,
     )
     thread = threading.Thread(target=server.serve_forever, name="tensorwatch-httpd", daemon=True)

@@ -233,6 +233,8 @@ class Window:
 
     open: bool = True
     published: int = 0
+    #: Whether it shows boards, or is the queue page.
+    boards: bool = True
 
     def present(self) -> bool:
         return self.open
@@ -248,7 +250,8 @@ def link_for(machine):
     def make(spec=None, window=None) -> tuple[remote.RemoteLink, Window]:
         window = window or Window()
         link = remote.RemoteLink(spec or RemoteSpec(name="gpu", ssh="gpu-host", label="GPU box"),
-                                 window.publish, window.present, machine.ssh)
+                                 window.publish, window.present, machine.ssh,
+                                 boards=lambda: window.boards)
         links.append(link)
         link.start()
         return link, window
@@ -339,6 +342,17 @@ def test_a_watched_remote_is_kept_up_but_not_treated_as_a_window(machine, link_f
     assert remote_sup.watchers == 0
 
 
+def test_the_remotes_boards_start_only_once_someone_here_looks_at_boards(machine, link_for):
+    machine.supervisor._boards_wanted = False
+    link, window = link_for(window=Window(boards=False))
+    wait_until(connected(link))
+    time.sleep(1.5)  # a ping, too
+    assert not machine.supervisor._boards_wanted
+    window.boards = True
+    wait_until(lambda: machine.supervisor._boards_wanted, timeout=4, what="the remote to hear of it")
+    assert len(machine.calls("-N")) == 1  # through the same connection
+
+
 def test_clock_skew_is_measured_once_and_corrected(machine, link_for, monkeypatch):
     real = time.time
     # This machine's clock is an hour ahead of the remote's (the same process here).
@@ -349,12 +363,16 @@ def test_clock_skew_is_measured_once_and_corrected(machine, link_for, monkeypatc
     assert link._offset == pytest.approx(3600, abs=1)
     board = {"name": "b", "host": "b", "since": 1000.0, "last_event": 2000.0}
     job = {"id": 1, "since": 500.0, "queued_at": 400.0}
+    done = {"id": 2, "since": 500.0, "finished_at": 600.0}
     link._absorb({"now": real() + 7, "boards": [board],
-                  "queue": {"running": [job], "queued": [], "updated_at": 100.0}}, publish=False)
+                  "queue": {"running": [job], "queued": [], "attention": [dict(job)], "recent": [done],
+                            "updated_at": 100.0}}, publish=False)
     shifted = link.to_json()
     # The frame's own "now" (delivery delay) does not move it.
     assert shifted["boards"][0]["since"] == pytest.approx(4600.0, abs=1)
     assert shifted["queue"]["running"][0]["queued_at"] == pytest.approx(4000.0, abs=1)
+    assert shifted["queue"]["attention"][0]["since"] == pytest.approx(4100.0, abs=1)
+    assert shifted["queue"]["recent"][0]["finished_at"] == pytest.approx(4200.0, abs=1)
     assert shifted["queue"]["updated_at"] == pytest.approx(3700.0, abs=1)
 
 

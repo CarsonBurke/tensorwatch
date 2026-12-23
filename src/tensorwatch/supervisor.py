@@ -29,6 +29,7 @@ from typing import Any, Callable, Iterable, Literal, Mapping
 
 from .config import BoardSpec, Config, log_dir
 from . import activity, procstats
+from .queue import JOB_LISTS
 
 #: Log files are truncated-by-rotation at this size; TensorBoard is chatty on
 #: reload errors, and a board can stay up for as long as a window is open.
@@ -163,8 +164,13 @@ class Supervisor:
         config: Config,
         queue_source: Callable[[], Any] | None = None,
         activity_source: Callable[[], Mapping[str, Any]] | None = None,
+        defer_boards: bool = False,
     ) -> None:
         self._config = config
+        #: Whether ``always`` boards run yet. A manager started on demand waits
+        #: for a visitor who came for boards: checking the queue from a phone
+        #: must not load every TensorBoard on a machine that is busy training.
+        self._boards_wanted = not defer_boards
         #: Optional callable returning the remotes' state for the dashboard.
         self._remote_source: Callable[[], Any] | None = None
         #: Optional callable returning per-board logdir activity; this is what makes
@@ -182,6 +188,10 @@ class Supervisor:
         #: can keep a stream open for many minutes, so peers keep this manager
         #: up by asking regularly instead (see :meth:`touch`).
         self._peers: set[queue.Queue[str]] = set()
+        #: Streams of the queue page, which get the queue and nothing else.
+        self._queue_viewers: set[queue.Queue[str]] = set()
+        #: The queue frame last pushed, without its timestamps.
+        self._queue_sent = ""
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stopping = threading.Event()
@@ -198,6 +208,8 @@ class Supervisor:
         #: CLI. A manager starts with none: if another machine's ``remote hello``
         #: started it, connecting to its own remotes would be wrong.
         self._last_window = float("-inf")
+        #: The same, counting only windows that show boards, not the queue page.
+        self._last_board_window = float("-inf")
         self._pending_config: Config | None = None
         self._snapshot: tuple[BoardStatus, ...] = ()
         self._activity: Mapping[str, Any] = {}
@@ -218,18 +230,39 @@ class Supervisor:
         with self._lock:
             return len(self._subscribers) - len(self._peers)
 
-    def touch(self, peer: bool = False) -> None:
+    @property
+    def watched(self) -> bool:
+        """Whether anyone follows along, here or through a peer."""
+        with self._lock:
+            return bool(self._subscribers)
+
+    def touch(self, peer: bool = False, boards: bool = True) -> None:
         """Note a control request, so a CLI call does not race the idle exit.
 
         A ``peer`` is another TensorWatch showing this one's boards: it keeps
         this manager up, but is not a window here. Counting it as one would let
         two machines that list each other as remotes keep each other up forever.
+        A request with ``boards`` false (the queue page) does not start the
+        ``always`` boards of a manager that waits for a visitor to want them.
         """
         now = time.monotonic()
         with self._lock:
             self._last_seen = now
             if not peer:
                 self._last_window = now
+                if boards:
+                    self._last_board_window = now
+        if boards:
+            self.want_boards()
+
+    def want_boards(self) -> None:
+        """Start the ``always`` boards of a manager that waited for a visitor to
+        want them. Unlike :meth:`touch`, this does not keep the manager up."""
+        with self._lock:
+            wake = not self._boards_wanted
+            self._boards_wanted = True
+        if wake:
+            self._wake.set()
 
     def idle_for(self) -> float:
         """Seconds since the last dashboard disconnected or request arrived.
@@ -253,6 +286,16 @@ class Supervisor:
                 return 0.0
             return max(0.0, time.monotonic() - self._last_window)
 
+    def board_window_idle_for(self) -> float:
+        """Like :meth:`window_idle_for`, but the queue page does not count.
+
+        This is what decides whether remotes are asked for their boards.
+        """
+        with self._lock:
+            if self._subscribers - self._peers - self._queue_viewers:
+                return 0.0
+            return max(0.0, time.monotonic() - self._last_board_window)
+
     def publish(self) -> None:
         """Push a state frame without touching child state.
 
@@ -260,10 +303,8 @@ class Supervisor:
         the supervisor thread already built.
         """
         with self._lock:
-            payload = self._encode(self._snapshot)
-            subscribers = list(self._subscribers)
             self._last_publish = time.time()
-        self._broadcast(payload, subscribers)
+            self._broadcast(self._snapshot)
 
     # ---------------------------------------------------------------- lifecycle
 
@@ -323,26 +364,33 @@ class Supervisor:
 
     # ------------------------------------------------------------------- events
 
-    def subscribe(self, peer: bool = False) -> queue.Queue[str]:
+    def subscribe(self, peer: bool = False, queue_only: bool = False) -> queue.Queue[str]:
         channel: queue.Queue[str] = queue.Queue(maxsize=32)
         with self._lock:
             self._subscribers.add(channel)
             if peer:
                 self._peers.add(channel)
+            if queue_only:
+                self._queue_viewers.add(channel)
+                # This viewer starts from now, perhaps ahead of the frame last
+                # pushed: going back to that one is news to them.
+                self._queue_sent = ""
             # Enqueue the first frame while holding the lock: a publish that
             # starts right after the add must not overtake this snapshot.
-            channel.put_nowait(self._encode(self._snapshot))
+            payload = self._payload(self._snapshot)
+            channel.put_nowait(_dump(_queue_view(payload) if queue_only else payload))
         return channel
 
     def unsubscribe(self, channel: queue.Queue[str]) -> None:
         now = time.monotonic()
         with self._lock:
-            self._subscribers.discard(channel)
             self._last_seen = now
-            if channel in self._peers:
-                self._peers.discard(channel)
-            else:
+            if channel not in self._peers:
                 self._last_window = now
+                if channel not in self._queue_viewers:
+                    self._last_board_window = now
+            for group in (self._subscribers, self._peers, self._queue_viewers):
+                group.discard(channel)
 
     # -------------------------------------------------------------- internals
 
@@ -450,7 +498,7 @@ class Supervisor:
         if runtime.override is not None:
             return runtime.override
         if spec.autostart == "always":
-            return True
+            return self._boards_wanted
         if spec.autostart == "on_demand":
             if runtime.state is State.starting:
                 # A board that is still scanning its logdir must not be killed
@@ -786,17 +834,25 @@ class Supervisor:
             if not changed:
                 return
             self._last_publish = now
-            payload = self._encode(fresh)
-            subscribers = list(self._subscribers)
-        self._broadcast(payload, subscribers)
+            self._broadcast(fresh)
 
-    @staticmethod
-    def _broadcast(payload: str, subscribers: Iterable[queue.Queue[str]]) -> None:
-        for channel in subscribers:
-            try:
-                channel.put_nowait(payload)
-            except queue.Full:
-                pass
+    def _broadcast(self, statuses: tuple[BoardStatus, ...]) -> None:
+        """Push the state to every stream.
+
+        Call with the lock held, so that frames from two threads arrive in the
+        order they were made: the queue page gets no later one to set it right.
+        """
+        payload = self._payload(statuses)
+        if dashboards := self._subscribers - self._queue_viewers:
+            _push(_dump(payload), dashboards)
+        if self._queue_viewers:
+            # Boards' memory and CPU push a frame every few seconds; a phone
+            # is only woken when the queue itself says something new.
+            view = _queue_view(payload)
+            content = _dump({**view, "now": None})
+            if content != self._queue_sent:
+                self._queue_sent = content
+                _push(_dump(view), self._queue_viewers)
 
     @staticmethod
     def _significant(statuses: Iterable[BoardStatus]) -> tuple[Any, ...]:
@@ -807,29 +863,87 @@ class Supervisor:
             for s in statuses
         )
 
-    def _encode(self, statuses: tuple[BoardStatus, ...]) -> str:
+    def _payload(self, statuses: tuple[BoardStatus, ...]) -> dict[str, Any]:
         server = self._config.server
         snapshot = self._queue_source() if self._queue_source is not None else None
         remotes = self._remote_source() if self._remote_source is not None else []
-        return json.dumps(
-            {
-                "api": API_VERSION,
-                "boards": [status.to_json() for status in statuses],
-                "queue": snapshot.to_json() if snapshot is not None else None,
-                "remotes": remotes,
-                "server": {
-                    "keep_warm": server.keep_warm,
-                    "port": server.port,
-                    "config_path": str(self._config.path),
-                    "queue_visible": self._config.queue.visible,
-                    "idle_exit": server.idle_exit,
-                    "hostname": socket.gethostname(),
-                },
-                "now": time.time(),
+        return {
+            "api": API_VERSION,
+            "boards": [status.to_json() for status in statuses],
+            "queue": snapshot.to_json() if snapshot is not None else None,
+            "remotes": remotes,
+            "server": {
+                "keep_warm": server.keep_warm,
+                "port": server.port,
+                "config_path": str(self._config.path),
+                "queue_visible": self._config.queue.visible,
+                "idle_exit": server.idle_exit,
+                "hostname": socket.gethostname(),
             },
-            separators=(",", ":"),
-        )
+            "now": time.time(),
+        }
 
-    def state_json(self) -> str:
+    def state_json(self, queue_only: bool = False) -> str:
         with self._lock:
-            return self._encode(self._snapshot)
+            payload = self._payload(self._snapshot)
+        return _dump(_queue_view(payload) if queue_only else payload)
+
+
+def _dump(payload: Mapping[str, Any]) -> str:
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _push(frame: str, channels: Iterable[queue.Queue[str]]) -> None:
+    """Queue a frame for each stream. Each frame is the whole state, so one that
+    has fallen behind loses its oldest, never this one."""
+    for channel in channels:
+        while True:
+            try:
+                channel.put_nowait(frame)
+                break
+            except queue.Full:
+                try:
+                    channel.get_nowait()
+                except queue.Empty:
+                    pass  # its reader caught up in between
+
+
+#: What the queue page is told about a queue and its jobs: what it shows. People
+#: the page is shared with see this, so paths, boards and error texts, which name
+#: files and hosts, stay out. The dashboard has them.
+_SHARED_QUEUE = ("connected", "active_leases", "effective_limit", "paused", "admission_blocked")
+_SHARED_JOB = (
+    "id", "name", "state", "priority", "reason", "project", "since", "queued_at", "time_limit",
+    "attempts", "wait", "standing", "cancelling", "cpu", "vram", "memory", "outcome", "finished_at",
+)
+
+
+def _queue_view(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The part of the state the queue page shows: each machine's queue, no boards."""
+
+    def pick(source: Mapping[str, Any], keys: Iterable[str]) -> dict[str, Any]:
+        # A key an older TensorWatch does not send stays absent: the page can tell.
+        return {key: source[key] for key in keys if key in source}
+
+    def trim(snapshot: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if snapshot is None:
+            return None
+        return pick(snapshot, _SHARED_QUEUE) | {
+            key: [pick(job, _SHARED_JOB) for job in snapshot[key]] for key in JOB_LISTS if key in snapshot
+        }
+
+    def link_view(link: Mapping[str, Any]) -> dict[str, Any]:
+        error = link.get("error")
+        return {
+            **pick(link, ("name", "label", "state", "enabled")),
+            "error": {"kind": error.get("kind")} if error else None,
+            "queue": trim(link.get("queue")),
+        }
+
+    return {
+        "api": payload["api"],
+        "queue": trim(payload["queue"]),
+        "remotes": [link_view(link) for link in payload["remotes"]],
+        "server": {"hostname": payload["server"]["hostname"]},
+        "now": payload["now"],
+    }

@@ -91,7 +91,8 @@ The dashboard follows the system's reduced-motion setting.
 When [mlq](https://github.com/CarsonBurke/mlqueue) is running, the sidebar
 shows running GPU jobs and which boards they belong to. Select **Show full
 queue** or press `Shift`+`Q` to expand the list and its controls inside the
-sidebar. Stop and cancel actions take a second click.
+sidebar. The overview has the whole queue. [Manage the queue](#manage-the-queue)
+covers the controls.
 
 Removing a board unregisters it and leaves its logdir on disk. Use the **Undo**
 toast to restore the registry entry, including its port and comments.
@@ -107,6 +108,20 @@ toast to restore the registry entry, including its port and comments.
 | `q` / `Shift`+`Q` | Fold the sidebar queue / toggle the full list |
 | `[` | Collapse the sidebar to status dots |
 | `r` / `Esc` | Reload the registry / close the topmost menu, sheet, or panel |
+
+## Manage the queue
+
+The overview lists each machine's jobs in the order mlq will run them, with
+what each one waits for and what running jobs use. From there you can:
+
+- pause the queue, so that running jobs carry on and nothing new starts, and
+  resume it
+- stop a running job or cancel a waiting one, after a confirmation
+- release a held job
+- retry a job that failed or was lost
+
+<http://127.0.0.1:6005/queue> is the same list without the boards. Checking it
+doesn't start any TensorBoards.
 
 ## Watch another machine
 

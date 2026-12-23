@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import socket
 from dataclasses import replace
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 from conftest import wait_until
 from tensorwatch import procstats
 from tensorwatch.config import BoardSpec, Config, ServerSpec
+from tensorwatch.queue import QueueSnapshot
 from tensorwatch.supervisor import Supervisor, probe
 
 
@@ -316,3 +318,90 @@ def test_raise_file_limit_lifts_the_soft_limit(monkeypatch):
     assert raise_file_limit(65536) == (4096, 4096)  # never above the hard limit
     limits["value"] = (131072, 1_048_576)
     assert raise_file_limit(65536) == (131072, 1_048_576)  # never lowered
+
+
+def test_a_deferred_manager_starts_no_boards_for_the_queue_page(tmp_path, fake_tb, free_port, home):
+    sup = Supervisor(build(tmp_path, fake_tb, free_port, autostart="always"), defer_boards=True)
+    sup.start()
+    try:
+        sup.touch(boards=False)
+        time.sleep(0.5)
+        assert state_of(sup) == "stopped"
+        sup.touch()
+        assert wait_until(lambda: state_of(sup) == "running")
+        sup.touch(boards=False)  # nor does it take them away again
+        time.sleep(0.3)
+        assert state_of(sup) == "running"
+    finally:
+        sup.shutdown()
+
+
+def test_board_traffic_starts_boards_without_keeping_the_manager_up(tmp_path, fake_tb, free_port, home):
+    sup = Supervisor(build(tmp_path, fake_tb, free_port, autostart="always"), defer_boards=True)
+    sup._last_seen = time.monotonic() - 50
+    sup.start()
+    try:
+        sup.want_boards()
+        assert wait_until(lambda: state_of(sup) == "running")
+        assert sup.idle_for() >= 50
+    finally:
+        sup.shutdown()
+
+
+def test_only_windows_with_boards_ask_remotes_for_theirs(tmp_path):
+    sup = Supervisor(Config(server=ServerSpec(), boards=(), path=tmp_path / "config.toml"))
+    page = sup.subscribe(queue_only=True)
+    sup.touch(boards=False)
+    sup.touch(peer=True)
+    assert sup.window_idle_for() == 0 and sup.board_window_idle_for() == float("inf")
+    sup.unsubscribe(page)
+    sup.unsubscribe(sup.subscribe(peer=True))
+    assert sup.board_window_idle_for() == float("inf")
+    dashboard = sup.subscribe()
+    assert sup.board_window_idle_for() == 0
+    sup.unsubscribe(dashboard)
+    assert sup.board_window_idle_for() < 1
+
+
+def test_a_stream_that_fell_behind_still_ends_on_the_newest_state(tmp_path):
+    source = {"slots": 0}
+    sup = Supervisor(Config(server=ServerSpec(), boards=(), path=tmp_path / "config.toml"),
+                     queue_source=lambda: QueueSnapshot(connected=True, active_leases=source["slots"]))
+    streams = [sup.subscribe(queue_only=True), sup.subscribe()]
+    for source["slots"] in range(1, 100):
+        sup.publish()
+    for stream in streams:
+        frames = [json.loads(stream.get_nowait())["queue"]["active_leases"] for _ in range(stream.qsize())]
+        assert frames == list(range(68, 100))
+
+
+def test_the_queue_stream_only_carries_queue_changes(tmp_path):
+    source = {"snapshot": QueueSnapshot(connected=True)}
+    sup = Supervisor(Config(server=ServerSpec(), boards=(), path=tmp_path / "config.toml"),
+                     queue_source=lambda: source["snapshot"])
+    dashboard, page = sup.subscribe(), sup.subscribe(queue_only=True)
+    assert "boards" in json.loads(dashboard.get_nowait())
+    assert "boards" not in json.loads(page.get_nowait())
+
+    sup.publish()
+    page.get_nowait()  # the first push is not known to be old news
+    sup.publish()
+    assert dashboard.qsize() == 2 and page.empty()
+
+    source["snapshot"] = QueueSnapshot(connected=True, paused=True)
+    sup.publish()
+    assert json.loads(page.get_nowait())["queue"]["paused"] is True
+
+    # A second page opens on a state nobody pushed. Going back to the pushed
+    # one is news to it.
+    source["snapshot"] = QueueSnapshot(connected=True)
+    late = sup.subscribe(queue_only=True)
+    assert json.loads(late.get_nowait())["queue"]["paused"] is False
+    source["snapshot"] = QueueSnapshot(connected=True, paused=True)
+    sup.publish()
+    assert json.loads(late.get_nowait())["queue"]["paused"] is True
+
+    sup.unsubscribe(page), sup.unsubscribe(late)
+    assert sup.watched
+    sup.unsubscribe(dashboard)
+    assert not sup.watched
