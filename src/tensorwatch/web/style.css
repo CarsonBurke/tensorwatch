@@ -356,7 +356,9 @@ button.sect:hover { color: var(--fg); }
 
 #main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 #panes { position: relative; flex: 1; min-height: 0; overflow: hidden; container-type: inline-size; }
-iframe.pane { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #fff; }
+/* No background: it shows until TensorBoard's first paint, so the page behind
+   has to. No color-scheme either: it would change the theme TensorBoard picks. */
+iframe.pane { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
 .view { position: absolute; inset: 0; overflow-y: auto; }
 
 /* status pages */
